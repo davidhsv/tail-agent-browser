@@ -548,4 +548,401 @@ func TestLocalTunnel(t *testing.T) {
 	if _, err := tun.Start(ctx, "127.0.0.1:43210"); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled Start error = %v, want context.Canceled", err)
 	}
+
+	if got := tun.HealthStatus(); got != HealthLocal {
+		t.Errorf("LocalTunnel.HealthStatus() = %q, want %q", got, HealthLocal)
+	}
+}
+
+func TestTailcatTunnel_PersistentKeyFlag(t *testing.T) {
+	tests := []struct {
+		name     string
+		key      string
+		wantFlag string
+		stderr   string
+		stdout   string
+		wantAddr string
+	}{
+		{
+			name:     "empty key uses ephemeral new",
+			key:      "",
+			wantFlag: "--key=new",
+			stdout:   `{"listenAddr":"tcEphemeral1"}` + "\n",
+			wantAddr: "tcEphemeral1",
+		},
+		{
+			name:     "named key passes --key=<name>",
+			key:      "default",
+			wantFlag: "--key=default",
+			stdout:   `{"listenAddr":"tcPersistentDefault"}` + "\n",
+			wantAddr: "tcPersistentDefault",
+		},
+		{
+			name:     "file path key passes --key=<path> and parses saved-key stderr fallback",
+			key:      "  /etc/tailcat/browser.private.json  ",
+			wantFlag: "--key=/etc/tailcat/browser.private.json",
+			stderr:   "# 🐈 Server listening with saved key \"/etc/tailcat/browser.private.json\": tcSavedKeyPath99\n",
+			wantAddr: "tcSavedKeyPath99",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newFakeProcess()
+			exec := &fakeExecutor{
+				startFn: func(ctx context.Context, name string, args []string, env []string) (execx.Process, error) {
+					go func() {
+						if tc.stderr != "" {
+							_, _ = io.WriteString(proc.stderrW, tc.stderr)
+						}
+						if tc.stdout != "" {
+							_, _ = io.WriteString(proc.stdoutW, tc.stdout)
+						}
+					}()
+					return proc, nil
+				},
+			}
+
+			tun := NewTailcatTunnel(exec, TailcatOptions{
+				Key:            tc.key,
+				StartupTimeout: 2 * time.Second,
+				StopTimeout:    200 * time.Millisecond,
+			})
+
+			if got := tun.HealthStatus(); got != HealthStopped {
+				t.Fatalf("HealthStatus before Start = %q, want %q", got, HealthStopped)
+			}
+
+			ep, err := tun.Start(context.Background(), "127.0.0.1:43210")
+			if err != nil {
+				t.Fatalf("Start failed: %v", err)
+			}
+			defer func() { _ = tun.Close() }()
+
+			wantArgs := []string{"--json", "serve", tc.wantFlag, "80:127.0.0.1:43210"}
+			if !reflect.DeepEqual(exec.lastArgs, wantArgs) {
+				t.Errorf("args = %v, want %v", exec.lastArgs, wantArgs)
+			}
+			if ep.Address != tc.wantAddr {
+				t.Errorf("Address = %q, want %q", ep.Address, tc.wantAddr)
+			}
+			if got := tun.HealthStatus(); got != HealthOK {
+				t.Errorf("HealthStatus after Start = %q, want %q", got, HealthOK)
+			}
+		})
+	}
+}
+
+func TestTailcatTunnel_HealthStatusTransitionsWithoutAutoReconnect(t *testing.T) {
+	proc := newFakeProcess()
+	exec := &fakeExecutor{
+		startFn: func(ctx context.Context, name string, args []string, env []string) (execx.Process, error) {
+			go func() {
+				_, _ = io.WriteString(proc.stdoutW, `{"listenAddr":"tcHealthNoReconnect"}`+"\n")
+			}()
+			return proc, nil
+		},
+	}
+
+	tun := NewTailcatTunnel(exec, TailcatOptions{
+		StartupTimeout: 2 * time.Second,
+		StopTimeout:    200 * time.Millisecond,
+	})
+
+	if got := tun.HealthStatus(); got != HealthStopped {
+		t.Fatalf("initial HealthStatus = %q, want %q", got, HealthStopped)
+	}
+
+	if _, err := tun.Start(context.Background(), "127.0.0.1:43210"); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if got := tun.HealthStatus(); got != HealthOK {
+		t.Fatalf("running HealthStatus = %q, want %q", got, HealthOK)
+	}
+
+	// Simulate unexpected exit while AutoReconnect is false.
+	proc.finish(errors.New("exit status 1"))
+	waitForCondition(t, time.Second, func() bool {
+		return tun.HealthStatus() == HealthStopped
+	}, "HealthStatus to become stopped after process exit")
+
+	if err := tun.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if got := tun.HealthStatus(); got != HealthStopped {
+		t.Errorf("closed HealthStatus = %q, want %q", got, HealthStopped)
+	}
+}
+
+func TestTailcatTunnel_AutoReconnectRecoversAfterUnexpectedExit(t *testing.T) {
+	beforeGoroutines := runtime.NumGoroutine()
+
+	var (
+		mu       sync.Mutex
+		attempts int
+		procs    []*fakeProcess
+		events   []string
+	)
+	reconnectedCh := make(chan Endpoint, 2)
+	secondAttemptGate := make(chan struct{})
+	secondAttemptReached := make(chan struct{})
+
+	exec := &fakeExecutor{
+		startFn: func(ctx context.Context, name string, args []string, env []string) (execx.Process, error) {
+			mu.Lock()
+			attempts++
+			attempt := attempts
+			mu.Unlock()
+
+			switch attempt {
+			case 1:
+				p := newFakeProcess()
+				mu.Lock()
+				procs = append(procs, p)
+				mu.Unlock()
+				go func() {
+					_, _ = io.WriteString(p.stdoutW, `{"listenAddr":"tcInitialAddr"}`+"\n")
+				}()
+				return p, nil
+			case 2:
+				// Signal that reconnect attempt started and fail once to exercise backoff retry.
+				close(secondAttemptReached)
+				<-secondAttemptGate
+				return nil, errors.New("temporary DERP unreachable")
+			default:
+				p := newFakeProcess()
+				mu.Lock()
+				procs = append(procs, p)
+				mu.Unlock()
+				go func() {
+					_, _ = io.WriteString(p.stdoutW, `{"listenAddr":"tcReconnectedAddr"}`+"\n")
+				}()
+				return p, nil
+			}
+		},
+	}
+
+	tun := NewTailcatTunnel(exec, TailcatOptions{
+		Key:                  "my-persistent-key",
+		StartupTimeout:       2 * time.Second,
+		StopTimeout:          200 * time.Millisecond,
+		AutoReconnect:        true,
+		ReconnectBaseBackoff: 10 * time.Millisecond,
+		ReconnectMaxBackoff:  40 * time.Millisecond,
+		OnReconnect: func(ep Endpoint) {
+			reconnectedCh <- ep
+		},
+		OnEvent: func(msg string) {
+			mu.Lock()
+			events = append(events, msg)
+			mu.Unlock()
+		},
+	})
+
+	ep, err := tun.Start(context.Background(), "127.0.0.1:43210")
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if ep.Address != "tcInitialAddr" {
+		t.Fatalf("initial Address = %q, want %q", ep.Address, "tcInitialAddr")
+	}
+	if got := tun.HealthStatus(); got != HealthOK {
+		t.Fatalf("initial HealthStatus = %q, want %q", got, HealthOK)
+	}
+
+	// Kill the first tailcat process unexpectedly.
+	mu.Lock()
+	firstProc := procs[0]
+	mu.Unlock()
+	firstProc.finish(errors.New("exit status 2"))
+
+	// Wait until supervisor enters reconnect loop and calls attempt #2.
+	select {
+	case <-secondAttemptReached:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reconnect attempt")
+	}
+
+	if got := tun.HealthStatus(); got != HealthReconnecting {
+		t.Errorf("HealthStatus during reconnect = %q, want %q", got, HealthReconnecting)
+	}
+
+	// Unblock attempt #2 (which fails), letting attempt #3 succeed.
+	close(secondAttemptGate)
+
+	select {
+	case reconnectedEP := <-reconnectedCh:
+		if reconnectedEP.Address != "tcReconnectedAddr" {
+			t.Errorf("reconnected Address = %q, want %q", reconnectedEP.Address, "tcReconnectedAddr")
+		}
+		if reconnectedEP.BaseURL != "http://tcReconnectedAddr" {
+			t.Errorf("reconnected BaseURL = %q, want %q", reconnectedEP.BaseURL, "http://tcReconnectedAddr")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnReconnect callback")
+	}
+
+	if got := tun.HealthStatus(); got != HealthOK {
+		t.Errorf("HealthStatus after reconnect = %q, want %q", got, HealthOK)
+	}
+
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	lastProc := procs[len(procs)-1]
+	mu.Unlock()
+
+	if len(gotEvents) < 3 {
+		t.Errorf("expected at least 3 supervisor events (exit, retry fail, reconnected), got %v", gotEvents)
+	}
+
+	if err := tun.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if got := tun.HealthStatus(); got != HealthStopped {
+		t.Errorf("HealthStatus after Close = %q, want %q", got, HealthStopped)
+	}
+	if got := lastProc.interruptCalls.Load(); got != 1 {
+		t.Errorf("reconnected proc interrupt calls = %d, want 1", got)
+	}
+
+	// Verify zero goroutine leaks after Close.
+	waitForCondition(t, 500*time.Millisecond, func() bool {
+		return runtime.NumGoroutine() <= beforeGoroutines
+	}, fmt.Sprintf("goroutines to return to <= %d", beforeGoroutines))
+}
+
+func TestTailcatTunnel_CloseWhileReconnectingCancelsImmediately(t *testing.T) {
+	beforeGoroutines := runtime.NumGoroutine()
+
+	firstProc := newFakeProcess()
+	var startCalls atomic.Int32
+	exec := &fakeExecutor{
+		startFn: func(ctx context.Context, name string, args []string, env []string) (execx.Process, error) {
+			if startCalls.Add(1) == 1 {
+				go func() {
+					_, _ = io.WriteString(firstProc.stdoutW, `{"listenAddr":"tcBeforeDrop"}`+"\n")
+				}()
+				return firstProc, nil
+			}
+			return nil, errors.New("should not reconnect after Close")
+		},
+	}
+
+	tun := NewTailcatTunnel(exec, TailcatOptions{
+		StartupTimeout:       2 * time.Second,
+		StopTimeout:          200 * time.Millisecond,
+		AutoReconnect:        true,
+		ReconnectBaseBackoff: 10 * time.Second, // Very long backoff to prove Close cancels immediately.
+		ReconnectMaxBackoff:  30 * time.Second,
+	})
+
+	if _, err := tun.Start(context.Background(), "127.0.0.1:43210"); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	// Trigger unexpected exit so supervisor sleeps on the 10s backoff timer.
+	firstProc.finish(errors.New("exit status 1"))
+	waitForCondition(t, time.Second, func() bool {
+		return tun.HealthStatus() == HealthReconnecting
+	}, "HealthStatus to become reconnecting")
+
+	closeStart := time.Now()
+	if err := tun.Close(); err != nil {
+		t.Fatalf("Close while reconnecting failed: %v", err)
+	}
+	elapsed := time.Since(closeStart)
+	if elapsed > time.Second {
+		t.Errorf("Close took %s while reconnecting, expected immediate cancellation", elapsed)
+	}
+	if got := tun.HealthStatus(); got != HealthStopped {
+		t.Errorf("HealthStatus after Close = %q, want %q", got, HealthStopped)
+	}
+	if got := startCalls.Load(); got != 1 {
+		t.Errorf("exec.Start calls = %d, want 1", got)
+	}
+
+	// Idempotent second Close.
+	if err := tun.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+
+	waitForCondition(t, 500*time.Millisecond, func() bool {
+		return runtime.NumGoroutine() <= beforeGoroutines
+	}, fmt.Sprintf("goroutines to return to <= %d", beforeGoroutines))
+}
+
+func TestTailcatTunnel_CloseDuringInFlightReconnectSpawn(t *testing.T) {
+	beforeGoroutines := runtime.NumGoroutine()
+
+	firstProc := newFakeProcess()
+	secondProc := newFakeProcess()
+	secondStarted := make(chan struct{})
+
+	var startCalls atomic.Int32
+	exec := &fakeExecutor{
+		startFn: func(ctx context.Context, name string, args []string, env []string) (execx.Process, error) {
+			switch startCalls.Add(1) {
+			case 1:
+				go func() {
+					_, _ = io.WriteString(firstProc.stdoutW, `{"listenAddr":"tcFirstAlive"}`+"\n")
+				}()
+				return firstProc, nil
+			case 2:
+				// Never emit listenAddr; stay blocked until Close interrupts it.
+				close(secondStarted)
+				return secondProc, nil
+			default:
+				return nil, errors.New("unexpected third Start call")
+			}
+		},
+	}
+
+	tun := NewTailcatTunnel(exec, TailcatOptions{
+		StartupTimeout:       10 * time.Second,
+		StopTimeout:          200 * time.Millisecond,
+		AutoReconnect:        true,
+		ReconnectBaseBackoff: 5 * time.Millisecond,
+		ReconnectMaxBackoff:  20 * time.Millisecond,
+	})
+
+	if _, err := tun.Start(context.Background(), "127.0.0.1:43210"); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	firstProc.finish(errors.New("exit status 1"))
+	select {
+	case <-secondStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reconnect spawn to start")
+	}
+
+	closeStart := time.Now()
+	if err := tun.Close(); err != nil {
+		t.Fatalf("Close during in-flight reconnect spawn failed: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > time.Second {
+		t.Errorf("Close took %s, expected immediate interruption of in-flight reconnect", elapsed)
+	}
+	if got := secondProc.interruptCalls.Load(); got != 1 {
+		t.Errorf("secondProc interrupt calls = %d, want 1", got)
+	}
+	if got := tun.HealthStatus(); got != HealthStopped {
+		t.Errorf("HealthStatus after Close = %q, want %q", got, HealthStopped)
+	}
+
+	waitForCondition(t, 500*time.Millisecond, func() bool {
+		return runtime.NumGoroutine() <= beforeGoroutines
+	}, fmt.Sprintf("goroutines to return to <= %d", beforeGoroutines))
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s", timeout, desc)
 }

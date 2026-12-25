@@ -17,13 +17,15 @@ import (
 )
 
 const (
-	defaultTailcatBinary      = "tailcat"
-	defaultStartupTimeout     = 30 * time.Second
-	defaultStopTimeout        = 2 * time.Second
-	tailcatCurlPrefix         = "tailcat socks curl -s"
-	tailcatFallbackCurlPrefix = "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s"
-	maxCapturedStderrBytes    = 64 * 1024
-	fallbackGraceWindow       = 25 * time.Millisecond
+	defaultTailcatBinary        = "tailcat"
+	defaultStartupTimeout       = 30 * time.Second
+	defaultStopTimeout          = 2 * time.Second
+	defaultReconnectBaseBackoff = 2 * time.Second
+	defaultReconnectMaxBackoff  = 30 * time.Second
+	tailcatCurlPrefix           = "tailcat socks curl -s"
+	tailcatFallbackCurlPrefix   = "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s"
+	maxCapturedStderrBytes      = 64 * 1024
+	fallbackGraceWindow         = 25 * time.Millisecond
 )
 
 var (
@@ -32,31 +34,47 @@ var (
 )
 
 var (
-	_ Tunnel = (*TailcatTunnel)(nil)
-	_ Tunnel = (*LocalTunnel)(nil)
+	_ Tunnel         = (*TailcatTunnel)(nil)
+	_ HealthReporter = (*TailcatTunnel)(nil)
+	_ Tunnel         = (*LocalTunnel)(nil)
+	_ HealthReporter = (*LocalTunnel)(nil)
 )
 
-// TailcatOptions configures how TailcatTunnel spawns and shuts down tailcat.
+// TailcatOptions configures how TailcatTunnel spawns, supervises, and shuts down tailcat.
 type TailcatOptions struct {
-	Binary         string
-	StartupTimeout time.Duration
-	StopTimeout    time.Duration
+	Binary               string
+	Key                  string
+	StartupTimeout       time.Duration
+	StopTimeout          time.Duration
+	AutoReconnect        bool
+	ReconnectBaseBackoff time.Duration
+	ReconnectMaxBackoff  time.Duration
+	OnReconnect          func(Endpoint)
+	OnEvent              func(msg string)
 }
 
-// TailcatTunnel exposes a local TCP address over an ephemeral tailcat tunnel.
+// TailcatTunnel exposes a local TCP address over a tailcat tunnel.
 type TailcatTunnel struct {
 	exec execx.Executor
 	opts TailcatOptions
 
-	mu       sync.Mutex
-	starting bool
-	rp       *runningProc
+	closeMu sync.Mutex
+
+	mu             sync.Mutex
+	starting       bool
+	active         bool
+	status         string
+	rp             *runningProc
+	stopCh         chan struct{}
+	supervisorDone chan struct{}
 }
 
 type runningProc struct {
 	proc     execx.Process
 	waitDone chan struct{}
 	waitErr  error
+
+	stopMu sync.Mutex
 }
 
 type tailcatJSONLine struct {
@@ -71,20 +89,65 @@ func NewTailcatTunnel(exec execx.Executor, opts TailcatOptions) *TailcatTunnel {
 	if opts.Binary == "" {
 		opts.Binary = defaultTailcatBinary
 	}
+	opts.Key = strings.TrimSpace(opts.Key)
 	if opts.StartupTimeout <= 0 {
 		opts.StartupTimeout = defaultStartupTimeout
 	}
 	if opts.StopTimeout <= 0 {
 		opts.StopTimeout = defaultStopTimeout
 	}
+	if opts.ReconnectBaseBackoff <= 0 {
+		opts.ReconnectBaseBackoff = defaultReconnectBaseBackoff
+	}
+	if opts.ReconnectMaxBackoff <= 0 {
+		opts.ReconnectMaxBackoff = defaultReconnectMaxBackoff
+	}
+	if opts.ReconnectMaxBackoff < opts.ReconnectBaseBackoff {
+		opts.ReconnectMaxBackoff = opts.ReconnectBaseBackoff
+	}
 	return &TailcatTunnel{
-		exec: exec,
-		opts: opts,
+		exec:   exec,
+		opts:   opts,
+		status: HealthStopped,
 	}
 }
 
-// Start spawns tailcat, waits for the ephemeral tc... listen address, and keeps
-// draining stdout/stderr in the background until the process exits.
+// HealthStatus returns the current tunnel health state ("ok", "reconnecting", or "stopped").
+func (t *TailcatTunnel) HealthStatus() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.status == "" {
+		return HealthStopped
+	}
+	if t.status == HealthOK && !t.opts.AutoReconnect && t.rp != nil {
+		select {
+		case <-t.rp.waitDone:
+			return HealthStopped
+		default:
+		}
+	}
+	return t.status
+}
+
+func (t *TailcatTunnel) tailcatArgs(localAddr string) []string {
+	keyArg := "new"
+	if t.opts.Key != "" {
+		keyArg = t.opts.Key
+	}
+	return []string{"--json", "serve", "--key=" + keyArg, "80:" + localAddr}
+}
+
+func (t *TailcatTunnel) emitEvent(msg string) {
+	if t.opts.OnEvent != nil {
+		t.opts.OnEvent(msg)
+	}
+}
+
+// Start spawns tailcat, waits for the tc... listen address, and keeps draining
+// stdout/stderr in the background until the process exits. When AutoReconnect
+// is enabled, Start also launches a supervisor that restarts tailcat on
+// unexpected exits.
 func (t *TailcatTunnel) Start(ctx context.Context, localAddr string) (Endpoint, error) {
 	localAddr = strings.TrimSpace(localAddr)
 	if localAddr == "" {
@@ -95,29 +158,75 @@ func (t *TailcatTunnel) Start(ctx context.Context, localAddr string) (Endpoint, 
 	}
 
 	t.mu.Lock()
-	if t.rp != nil || t.starting {
+	if t.active || t.starting {
 		t.mu.Unlock()
 		return Endpoint{}, errors.New("tailcat tunnel already started")
 	}
+	stopCh := make(chan struct{})
 	t.starting = true
+	t.stopCh = stopCh
 	t.mu.Unlock()
 
-	args := []string{"--json", "serve", "--key=new", "80:" + localAddr}
-	proc, err := t.exec.Start(context.Background(), t.opts.Binary, args, nil)
+	rp, ep, err := t.spawnOnce(ctx, localAddr, stopCh)
 	if err != nil {
 		t.mu.Lock()
 		t.starting = false
+		if t.stopCh == stopCh {
+			t.stopCh = nil
+		}
+		t.status = HealthStopped
 		t.mu.Unlock()
-		return Endpoint{}, fmt.Errorf("start %s: %w", t.opts.Binary, err)
+		return Endpoint{}, err
+	}
+
+	t.mu.Lock()
+	t.starting = false
+	closed := false
+	select {
+	case <-stopCh:
+		closed = true
+	default:
+	}
+	if closed || t.rp != rp {
+		if t.rp == rp {
+			t.rp = nil
+		}
+		t.active = false
+		t.status = HealthStopped
+		t.mu.Unlock()
+		_ = t.stopProc(rp)
+		return Endpoint{}, errors.New("tailcat tunnel closed during startup")
+	}
+
+	t.active = true
+	t.status = HealthOK
+	if t.opts.AutoReconnect {
+		supDone := make(chan struct{})
+		t.supervisorDone = supDone
+		go t.supervise(localAddr, rp, stopCh, supDone)
+	}
+	t.mu.Unlock()
+
+	return ep, nil
+}
+
+func (t *TailcatTunnel) spawnOnce(ctx context.Context, localAddr string, stopCh <-chan struct{}) (*runningProc, Endpoint, error) {
+	select {
+	case <-stopCh:
+		return nil, Endpoint{}, errors.New("tailcat tunnel closed")
+	default:
+	}
+
+	args := t.tailcatArgs(localAddr)
+	proc, err := t.exec.Start(context.Background(), t.opts.Binary, args, nil)
+	if err != nil {
+		return nil, Endpoint{}, fmt.Errorf("start %s: %w", t.opts.Binary, err)
 	}
 
 	rp := &runningProc{
 		proc:     proc,
 		waitDone: make(chan struct{}),
 	}
-	t.mu.Lock()
-	t.rp = rp
-	t.mu.Unlock()
 
 	startupDone := make(chan struct{})
 	defer close(startupDone)
@@ -153,6 +262,17 @@ func (t *TailcatTunnel) Start(ctx context.Context, localAddr string) (Endpoint, 
 		rp.waitErr = proc.Wait()
 		close(rp.waitDone)
 	}()
+
+	t.mu.Lock()
+	select {
+	case <-stopCh:
+		t.mu.Unlock()
+		_ = t.stopProc(rp)
+		return nil, Endpoint{}, errors.New("tailcat tunnel closed")
+	default:
+		t.rp = rp
+		t.mu.Unlock()
+	}
 
 	startupTimer := time.NewTimer(t.opts.StartupTimeout)
 	defer startupTimer.Stop()
@@ -196,37 +316,35 @@ func (t *TailcatTunnel) Start(ctx context.Context, localAddr string) (Endpoint, 
 			}
 		case <-rp.waitDone:
 			t.clearRunning(rp)
-			return Endpoint{}, formatPrematureExitErr(rp.waitErr, stderrBuf.String())
+			return nil, Endpoint{}, formatPrematureExitErr(rp.waitErr, stderrBuf.String())
 		case <-startupTimer.C:
 			if fallbackAddr != "" {
 				addr = fallbackAddr
 				break
 			}
 			_ = t.stopAndClear(rp)
-			return Endpoint{}, formatStartupTimeoutErr(t.opts.StartupTimeout, stderrBuf.String())
+			return nil, Endpoint{}, formatStartupTimeoutErr(t.opts.StartupTimeout, stderrBuf.String())
 		case <-ctx.Done():
 			_ = t.stopAndClear(rp)
-			return Endpoint{}, formatContextErr(ctx.Err(), stderrBuf.String())
+			return nil, Endpoint{}, formatContextErr(ctx.Err(), stderrBuf.String())
+		case <-stopCh:
+			_ = t.stopAndClear(rp)
+			return nil, Endpoint{}, errors.New("tailcat tunnel closed")
 		}
 	}
 
-	// Ensure the process did not exit right as the address was parsed.
+	// Ensure the process did not exit or get closed right as the address was parsed.
 	select {
 	case <-rp.waitDone:
 		t.clearRunning(rp)
-		return Endpoint{}, formatPrematureExitErr(rp.waitErr, stderrBuf.String())
+		return nil, Endpoint{}, formatPrematureExitErr(rp.waitErr, stderrBuf.String())
+	case <-stopCh:
+		_ = t.stopAndClear(rp)
+		return nil, Endpoint{}, errors.New("tailcat tunnel closed")
 	default:
 	}
 
-	t.mu.Lock()
-	t.starting = false
-	stillActive := t.rp == rp
-	t.mu.Unlock()
-	if !stillActive {
-		return Endpoint{}, errors.New("tailcat tunnel closed during startup")
-	}
-
-	return Endpoint{
+	return rp, Endpoint{
 		Address:            addr,
 		BaseURL:            "http://" + addr,
 		CurlPrefix:         tailcatCurlPrefix,
@@ -234,45 +352,158 @@ func (t *TailcatTunnel) Start(ctx context.Context, localAddr string) (Endpoint, 
 	}, nil
 }
 
-// Close gracefully interrupts tailcat, waits up to StopTimeout, and kills it if
-// still running. Close is idempotent and safe for concurrent use.
-func (t *TailcatTunnel) Close() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+func (t *TailcatTunnel) supervise(localAddr string, rp *runningProc, stopCh <-chan struct{}, done chan struct{}) {
+	defer close(done)
 
-	rp := t.rp
-	if rp == nil {
-		return nil
+	backoff := t.opts.ReconnectBaseBackoff
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-rp.waitDone:
+		}
+
+		// Re-check stopCh in case both channels became ready simultaneously.
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+
+		t.mu.Lock()
+		if t.rp == rp {
+			t.rp = nil
+		}
+		select {
+		case <-stopCh:
+			t.mu.Unlock()
+			return
+		default:
+		}
+		t.status = HealthReconnecting
+		t.mu.Unlock()
+
+		if rp.waitErr != nil {
+			t.emitEvent(fmt.Sprintf("tailcat exited unexpectedly (%v); reconnecting in %s", rp.waitErr, backoff))
+		} else {
+			t.emitEvent(fmt.Sprintf("tailcat exited unexpectedly; reconnecting in %s", backoff))
+		}
+
+		for {
+			if !waitBackoff(stopCh, backoff) {
+				return
+			}
+
+			nextRP, ep, err := t.spawnOnce(context.Background(), localAddr, stopCh)
+			if err != nil {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				nextBackoff := backoff * 2
+				if nextBackoff > t.opts.ReconnectMaxBackoff {
+					nextBackoff = t.opts.ReconnectMaxBackoff
+				}
+				t.emitEvent(fmt.Sprintf("tailcat reconnect failed (%v); retrying in %s", err, nextBackoff))
+				backoff = nextBackoff
+				continue
+			}
+
+			t.mu.Lock()
+			select {
+			case <-stopCh:
+				if t.rp == nextRP {
+					t.rp = nil
+				}
+				t.mu.Unlock()
+				_ = t.stopProc(nextRP)
+				return
+			default:
+			}
+			t.status = HealthOK
+			t.mu.Unlock()
+
+			backoff = t.opts.ReconnectBaseBackoff
+			rp = nextRP
+			t.emitEvent(fmt.Sprintf("tailcat reconnected: %s", ep.Address))
+			if t.opts.OnReconnect != nil {
+				t.opts.OnReconnect(ep)
+			}
+			break
+		}
 	}
-	err := t.stopRunningLocked(rp)
+}
+
+func waitBackoff(stopCh <-chan struct{}, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-stopCh:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// Close cancels any auto-reconnect loop, gracefully interrupts tailcat, waits
+// up to StopTimeout, kills it if still running, and waits for the supervisor to
+// exit. Close is idempotent and safe for concurrent use.
+func (t *TailcatTunnel) Close() error {
+	t.closeMu.Lock()
+	defer t.closeMu.Unlock()
+
+	t.mu.Lock()
+	if t.stopCh != nil {
+		close(t.stopCh)
+		t.stopCh = nil
+	}
+	rp := t.rp
 	t.rp = nil
+	t.active = false
+	t.status = HealthStopped
+	supDone := t.supervisorDone
+	t.mu.Unlock()
+
+	err := t.stopProc(rp)
+
+	if supDone != nil {
+		<-supDone
+		t.mu.Lock()
+		if t.supervisorDone == supDone {
+			t.supervisorDone = nil
+		}
+		t.mu.Unlock()
+	}
+
 	return err
 }
 
 func (t *TailcatTunnel) stopAndClear(rp *runningProc) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	t.starting = false
-	if t.rp != rp {
-		return nil
+	if t.rp == rp {
+		t.rp = nil
 	}
-	err := t.stopRunningLocked(rp)
-	t.rp = nil
-	return err
+	t.mu.Unlock()
+	return t.stopProc(rp)
 }
 
 func (t *TailcatTunnel) clearRunning(rp *runningProc) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	t.starting = false
 	if t.rp == rp {
 		t.rp = nil
 	}
+	t.mu.Unlock()
 }
 
-func (t *TailcatTunnel) stopRunningLocked(rp *runningProc) error {
+func (t *TailcatTunnel) stopProc(rp *runningProc) error {
+	if rp == nil {
+		return nil
+	}
+	rp.stopMu.Lock()
+	defer rp.stopMu.Unlock()
+
 	select {
 	case <-rp.waitDone:
 		return nil
@@ -487,4 +718,9 @@ func (LocalTunnel) Start(ctx context.Context, localAddr string) (Endpoint, error
 // Close is a no-op for LocalTunnel.
 func (LocalTunnel) Close() error {
 	return nil
+}
+
+// HealthStatus reports that LocalTunnel serves directly on localhost.
+func (LocalTunnel) HealthStatus() string {
+	return HealthLocal
 }

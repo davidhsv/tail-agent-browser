@@ -32,12 +32,13 @@ type runtimeDeps struct {
 	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
+	getenv           func(string) string
 	isTTY            func(io.Reader) bool
 	exec             execx.Executor
 	preflightOpts    preflight.Options
 	preflightCheck   func(ctx context.Context, exec execx.Executor, cfg config.Config, opts preflight.Options) error
 	newBrowser       func(exec execx.Executor, cfg config.Config) browser.Browser
-	newTunnel        func(exec execx.Executor, cfg config.Config) tunnel.Tunnel
+	newTunnel        func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel
 	newAuth          func() (*security.Authenticator, error)
 	newLogger        func(w io.Writer, noColor bool) supervise.Logger
 	shutdownTimeout  time.Duration
@@ -49,6 +50,7 @@ func defaultRuntimeDeps() runtimeDeps {
 		stdin:  os.Stdin,
 		stdout: os.Stdout,
 		stderr: os.Stderr,
+		getenv: os.Getenv,
 		isTTY:  isTerminal,
 		exec:   execx.NewOSExecutor(),
 		preflightCheck: func(ctx context.Context, exec execx.Executor, cfg config.Config, opts preflight.Options) error {
@@ -57,11 +59,11 @@ func defaultRuntimeDeps() runtimeDeps {
 		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
 			return browser.NewAgentBrowser(exec, cfg)
 		},
-		newTunnel: func(exec execx.Executor, cfg config.Config) tunnel.Tunnel {
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
 			if cfg.LocalOnly {
 				return tunnel.NewLocalTunnel()
 			}
-			return tunnel.NewTailcatTunnel(exec, tunnel.TailcatOptions{})
+			return tunnel.NewTailcatTunnel(exec, opts)
 		},
 		newAuth: func() (*security.Authenticator, error) {
 			return security.NewRandomAuthenticator()
@@ -84,6 +86,9 @@ func normalizeDeps(d runtimeDeps) runtimeDeps {
 	}
 	if d.stderr == nil {
 		d.stderr = def.stderr
+	}
+	if d.getenv == nil {
+		d.getenv = def.getenv
 	}
 	if d.isTTY == nil {
 		d.isTTY = def.isTTY
@@ -128,8 +133,8 @@ func main() {
 func run(ctx context.Context, args []string, deps runtimeDeps) error {
 	deps = normalizeDeps(deps)
 
-	// 1. Parse and validate CLI flags.
-	cfg, err := config.ParseFlags(args)
+	// 1. Parse and validate CLI flags and environment variables.
+	cfg, err := config.ParseFlagsWithEnv(args, deps.getenv)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUsage(deps.stdout)
@@ -151,7 +156,12 @@ func run(ctx context.Context, args []string, deps runtimeDeps) error {
 	}
 
 	// 4. Initialize security, browser, tunnel, and HTTP server components.
-	auth, err := deps.newAuth()
+	var auth *security.Authenticator
+	if cfg.Token != "" {
+		auth, err = security.NewAuthenticator(cfg.Token)
+	} else {
+		auth, err = deps.newAuth()
+	}
 	if err != nil {
 		return fmt.Errorf("initialize authenticator: %w", err)
 	}
@@ -172,23 +182,63 @@ func run(ctx context.Context, args []string, deps runtimeDeps) error {
 	}
 
 	br := deps.newBrowser(deps.exec, cfg)
-	tun := deps.newTunnel(deps.exec, cfg)
+
+	makeGuideParams := func(ep tunnel.Endpoint) guide.Params {
+		return guide.Params{
+			Mode:               string(cfg.Mode),
+			BaseURL:            ep.BaseURL,
+			CurlPrefix:         ep.CurlPrefix,
+			FallbackCurlPrefix: ep.FallbackCurlPrefix,
+			Token:              auth.Token(),
+			AllowDomains:       cfg.AllowDomains,
+			ConfirmMode:        string(cfg.ConfirmActions),
+			Persistent:         cfg.Persistent,
+		}
+	}
+
+	var (
+		srv           *server.Server
+		guideUpdateMu sync.Mutex
+		reconnected   bool
+	)
+
+	tailcatOpts := tunnel.TailcatOptions{
+		Key:           cfg.TailcatKey,
+		AutoReconnect: cfg.Persistent,
+		OnEvent: func(msg string) {
+			logger.LogWarn(msg)
+		},
+		OnReconnect: func(ep tunnel.Endpoint) {
+			guideUpdateMu.Lock()
+			reconnected = true
+			srv.SetGuideParams(makeGuideParams(ep))
+			guideUpdateMu.Unlock()
+			logger.LogInfo("tailcat tunnel reconnected: " + ep.BaseURL)
+		},
+	}
+
+	tun := deps.newTunnel(deps.exec, cfg, tailcatOpts)
+
+	var tunnelHealth func() string
+	if hr, ok := tun.(tunnel.HealthReporter); ok {
+		tunnelHealth = hr.HealthStatus
+	} else {
+		tunnelHealth = func() string { return tunnel.HealthOK }
+	}
 
 	detachCh := make(chan struct{})
 	var detachOnce sync.Once
 
-	srv := server.New(server.Options{
-		Browser:   br,
-		Auth:      auth,
-		Allowlist: allowlist,
-		Confirmer: confirmer,
-		Logger:    logger,
-		GuideParams: guide.Params{
-			Mode:         string(cfg.Mode),
-			Token:        auth.Token(),
-			AllowDomains: cfg.AllowDomains,
-			ConfirmMode:  string(cfg.ConfirmActions),
-		},
+	srv = server.New(server.Options{
+		Browser:      br,
+		Auth:         auth,
+		Allowlist:    allowlist,
+		Confirmer:    confirmer,
+		Logger:       logger,
+		GuideParams:  makeGuideParams(tunnel.Endpoint{}),
+		Persistent:   cfg.Persistent,
+		Mode:         string(cfg.Mode),
+		TunnelHealth: tunnelHealth,
 		OnDetach: func() {
 			detachOnce.Do(func() {
 				close(detachCh)
@@ -222,15 +272,11 @@ func run(ctx context.Context, args []string, deps runtimeDeps) error {
 	}
 
 	// 8. Populate live guide parameters and print the supervision banner.
-	srv.SetGuideParams(guide.Params{
-		Mode:               string(cfg.Mode),
-		BaseURL:            ep.BaseURL,
-		CurlPrefix:         ep.CurlPrefix,
-		FallbackCurlPrefix: ep.FallbackCurlPrefix,
-		Token:              auth.Token(),
-		AllowDomains:       cfg.AllowDomains,
-		ConfirmMode:        string(cfg.ConfirmActions),
-	})
+	guideUpdateMu.Lock()
+	if !reconnected {
+		srv.SetGuideParams(makeGuideParams(ep))
+	}
+	guideUpdateMu.Unlock()
 
 	logger.PrintBanner(supervise.BannerInfo{
 		Mode:               string(cfg.Mode),
@@ -241,6 +287,9 @@ func run(ctx context.Context, args []string, deps runtimeDeps) error {
 		Token:              auth.Token(),
 		AllowDomains:       cfg.AllowDomains,
 		ConfirmMode:        string(cfg.ConfirmActions),
+		Persistent:         cfg.Persistent,
+		StableToken:        cfg.Token != "",
+		TailcatKey:         cfg.TailcatKey,
 	})
 
 	// 9. Block until interrupted, detached by client, or server failure.
@@ -307,7 +356,7 @@ func printUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage: tail-agent-browser [flags]
 
 Expose a local browser session to a remote AI agent over an authenticated,
-supervised HTTP API (via an ephemeral tailcat tunnel or localhost).
+supervised HTTP API (via a tailcat tunnel or localhost).
 
 Flags:
   --attach                   Attach to an existing Chrome browser (default true)
@@ -322,6 +371,11 @@ Flags:
   --confirm-pattern string   Comma-separated regex patterns requiring confirmation
   --no-color                 Disable ANSI color output
   --session string           Explicit agent-browser session ID (auto-generated if empty)
+  --persistent               Keep session and bridge open across multiple agent runs (ignore POST /detach shutdown, auto-reconnect tunnel)
+  --tailcat-key string       Persistent tailcat key name or file path (empty uses ephemeral --key=new)
   -h, --help                 Show this help message
+
+Environment:
+  TAIL_AGENT_BROWSER_TOKEN   Stable Bearer token (>= 32 chars, no whitespace; auto-generated if unset)
 `)
 }

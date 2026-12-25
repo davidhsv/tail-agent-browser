@@ -76,6 +76,29 @@ tail-agent-browser --local-only
 tail-agent-browser --confirm-actions destructive
 ```
 
+### Persistent Mode (Recurring / Scheduled Routines)
+
+For recurring or scheduled AI agent routines (such as a Cloud Claude routine connecting to a local logged-in browser tab), combine `--persistent` with a saved `tailcat` key and a stable Bearer token in the environment:
+
+```bash
+# 1. Create a persistent tailcat key once (tailcat serve --key=... does not auto-create missing keys)
+tailcat genkey --key=whatsapp --fixed-region
+
+# 2. Export a stable Bearer token (environment variable only — never a CLI flag; minimum 32 chars)
+export TAIL_AGENT_BROWSER_TOKEN="$(openssl rand -hex 32)"
+
+# 3. Start the bridge in persistent mode
+tail-agent-browser --persistent --tailcat-key whatsapp --allow-domains "web.whatsapp.com"
+```
+
+Use `--fixed-region` (or `--region=<code>`) when generating the key to pin its DERP region so the `tc...` address stays stable across restarts and network changes.
+
+With `--persistent` enabled:
+- `POST /detach` becomes a no-op, leaving the bridge and browser session open across agent runs.
+- `GET /guide` marks the session as persistent and instructs agents not to detach.
+- `tailcat` automatically reconnects with exponential backoff (`2s` up to `30s`) if the tunnel drops (e.g. after sleep or a network change).
+- Pressing `Ctrl+C` (`SIGINT`/`SIGTERM`) still detaches the session and shuts down immediately.
+
 ## Architecture
 
 ```text
@@ -83,7 +106,7 @@ Remote AI Agent (any shell with curl)
         │
         │  Layer 4: GET /guide (self-describing plain-text API guide)
         ▼
-  tailcat socks curl  ──►  Layer 3: Ephemeral tailcat tunnel (WireGuard + DERP, tc...)
+  tailcat socks curl  ──►  Layer 3: tailcat tunnel (WireGuard + DERP, tc...)
                                    │
                                    ▼
                            Layer 2: Local HTTP bridge (127.0.0.1:<port>)
@@ -100,7 +123,7 @@ Remote AI Agent (any shell with curl)
 
 1. **Layer 1 — `agent-browser` Engine**: Executes browser actions over CDP in either `--attach` mode (existing Chrome with a dedicated pinned tab by default; detaches cleanly without closing your browser) or `--isolated` mode (fresh managed Chrome instance).
 2. **Layer 2 — Local HTTP Bridge**: Zero-dependency Go HTTP server bound strictly to `127.0.0.1`. Enforces Bearer authentication, URL validation, confirmation prompts, untrusted content framing, live terminal logging, and mutex serialization so concurrent requests never race.
-3. **Layer 3 — Ephemeral `tailcat` Tunnel**: Runs `tailcat --json serve --key=new 80:127.0.0.1:<port>` to expose the local bridge over an end-to-end encrypted WireGuard+DERP tunnel with a single-use `tc...` address (no Tailscale login or daemon needed). Skipped with `--local-only`.
+3. **Layer 3 — `tailcat` Tunnel**: Runs `tailcat --json serve --key=new 80:127.0.0.1:<port>` by default (or `--key=<name|path>` with `--tailcat-key`) to expose the local bridge over an end-to-end encrypted WireGuard+DERP tunnel (no Tailscale login or daemon needed). With `--persistent`, automatically reconnects with exponential backoff if the tunnel exits unexpectedly. Skipped with `--local-only`.
 4. **Layer 4 — Self-Describing `GET /guide`**: Returns a concise plain-text playbook containing the session's `curl` helper, active restrictions, endpoint examples, and safety rules.
 
 ## CLI Flags
@@ -119,14 +142,19 @@ Remote AI Agent (any shell with curl)
 | `--confirm-pattern` | `""` | Comma-separated regex patterns requiring confirmation (used with `--confirm-actions destructive`). |
 | `--no-color` | `false` | Disable ANSI color output (also honors the `NO_COLOR` environment variable). |
 | `--session` | auto | Explicit `agent-browser` session ID (defaults to `tail-agent-browser-<8hex>`). |
+| `--persistent` | `false` | Keep the session and bridge open across multiple agent runs (`POST /detach` becomes a no-op, `/guide` instructs agents not to detach, and `tailcat` auto-reconnects on drop). |
+| `--tailcat-key` | `""` | Persistent `tailcat` key name (loaded from `<config-dir>/tailcat/keys/<name>.private.json`) or file path; empty uses ephemeral `--key=new`. Cannot be combined with `--local-only`. |
+
+> **Environment variable — `TAIL_AGENT_BROWSER_TOKEN`**: Set this to supply a stable Bearer token instead of generating an ephemeral random token on each run. It is intentionally environment-only (never a CLI flag) and must be at least 32 characters with no whitespace (e.g. `openssl rand -hex 32`).
 
 ## HTTP API
 
-All endpoints — including `GET /guide` — require `Authorization: Bearer <token>`. JSON request bodies are limited to 1 MiB and reject unknown fields. Browser-touching endpoints execute sequentially under a mutex and return `410 Gone` after `POST /detach`.
+All endpoints — including `GET /guide` and `GET /health` — require `Authorization: Bearer <token>`. JSON request bodies are limited to 1 MiB and reject unknown fields. Browser-touching endpoints execute sequentially under a mutex and return `410 Gone` after a non-persistent `POST /detach`.
 
 | Method & Path | Parameters / JSON Body | Description |
 | :--- | :--- | :--- |
 | `GET /guide` | — | Self-describing plain-text control guide for the active session. |
+| `GET /health` | — | Bridge, session, and tunnel health status; returns `200 OK` when ready and `503 Service Unavailable` while reconnecting or detached. |
 | `GET /state` | `?diff=true`, `?depth=N`, `?selector=CSS`, `?format=json` | Current URL, title, and interactive accessibility tree (`@e1`, `@e2`, ...) or diff; untrusted content wrapped in nonce boundary. |
 | `POST /open` | `{"url":"https://..."}` | Navigate to an allowed `http`/`https` URL. |
 | `POST /click` | `{"ref":"@e1"}` or `{"role":"...","name":"...","text":"...","label":"...","exact":false}` | Click an element by `@ref` or semantic locator. |
@@ -138,11 +166,11 @@ All endpoints — including `GET /guide` — require `Authorization: Bearer <tok
 | `GET /screenshot` | — | Capture the current page as `image/png`. |
 | `GET /debug/console` | — | Recent browser console logs and page errors (nonce-wrapped plain text). |
 | `GET /debug/network` | `?filter=...`, `?status=...`, `?method=...` | Captured network requests (nonce-wrapped plain text). |
-| `POST /detach` | — | Detach the browser session and shut down the HTTP bridge and tunnel cleanly. |
+| `POST /detach` | — | Detach the browser session and shut down the HTTP bridge and tunnel cleanly (no-op in `--persistent` mode, leaving the session open). |
 
 ## Security Model
 
-- **Ephemeral 256-bit Bearer Auth & Lockout**: Each run generates a fresh 32-byte (64-hex-character) random token checked in constant time. After 10 failed authentication attempts within a 10-minute sliding window, the server locks out requests for 10 minutes with `429 Too Many Requests`.
+- **256-bit Bearer Auth & Lockout**: By default each run generates a fresh 32-byte (64-hex-character) random token checked in constant time; for persistent routines, a stable token (minimum 32 characters, no whitespace) can be provided via `TAIL_AGENT_BROWSER_TOKEN`. After 10 failed authentication attempts within a 10-minute sliding window, the server locks out requests for 10 minutes with `429 Too Many Requests`.
 - **Scheme & Domain Allowlist**: Only `http` and `https` URLs are permitted; `file://`, `chrome://`, `javascript:`, `data:`, and `about:` return `403 Forbidden`. When `--allow-domains` is set, exact hostnames and leading `*.domain` wildcard patterns (`*.example.com` matches subdomains, not `example.com`) are enforced:
   - In **`--attach` mode**, `--allow-domains` is enforced by the HTTP bridge on `POST /open` (`agent-browser` does not support `--allowed-domains` on attached sessions).
   - In **`--isolated` mode**, `--allow-domains` is enforced by the HTTP bridge **and** passed to `agent-browser --allowed-domains` for in-browser containment (blocking disallowed navigations, sub-resources, WebSockets, EventSource, `sendBeacon`, and WebRTC).
@@ -153,7 +181,7 @@ All endpoints — including `GET /guide` — require `Authorization: Bearer <tok
   - `destructive`: Prompts `[y/N]` on the local terminal before cross-host `/open`, Enter/Return `/press`, `/dialog` accept, actions matching destructive keywords (`delete`, `remove`, `destroy`, `submit`, `pay`, `purchase`, `checkout`, `transfer`, `send`, `confirm`, `logout`, `sign-out`, `revoke`, `reset`, `drop`), or any regex passed to `--confirm-pattern`.
   - `all`: Prompts before every mutating endpoint (`/open`, `/click`, `/fill`, `/press`, `/select`, `/dialog`).
   - Denied actions and non-interactive (non-TTY) stdin fail closed with `403 Forbidden`.
-- **Instant Teardown**: Pressing `Ctrl+C` (`SIGINT`/`SIGTERM`) or calling `POST /detach` gracefully stops the local HTTP server, closes the `tailcat` tunnel (discarding its ephemeral key), and detaches the `agent-browser` session without closing your attached Chrome window or tabs.
+- **Instant Teardown**: Pressing `Ctrl+C` (`SIGINT`/`SIGTERM`) — or calling `POST /detach` in default ephemeral mode — gracefully stops the local HTTP server, closes the `tailcat` tunnel, and detaches the `agent-browser` session without closing your attached Chrome window or tabs. In `--persistent` mode, `POST /detach` is a no-op while `Ctrl+C` still detaches and shuts down immediately.
 
 ## Development & Testing
 

@@ -9,7 +9,16 @@ import (
 	"testing"
 )
 
+func emptyEnv(string) string { return "" }
+
+func mapEnv(m map[string]string) func(string) string {
+	return func(k string) string {
+		return m[k]
+	}
+}
+
 func TestParseFlagsDefaults(t *testing.T) {
+	t.Setenv(EnvToken, "")
 	cfg, err := ParseFlags(nil)
 	if err != nil {
 		t.Fatalf("ParseFlags(nil) returned unexpected error: %v", err)
@@ -45,6 +54,15 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.NoColor {
 		t.Errorf("NoColor = true, want false")
 	}
+	if cfg.Persistent {
+		t.Errorf("Persistent = true, want false")
+	}
+	if cfg.TailcatKey != "" {
+		t.Errorf("TailcatKey = %q, want empty", cfg.TailcatKey)
+	}
+	if cfg.Token != "" {
+		t.Errorf("Token = %q, want empty", cfg.Token)
+	}
 	if !regexp.MustCompile(`^tail-agent-browser-[0-9a-f]{8}$`).MatchString(cfg.Session) {
 		t.Errorf("Session = %q, want format tail-agent-browser-<8hex>", cfg.Session)
 	}
@@ -54,6 +72,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 }
 
 func TestParseFlagsAllOptions(t *testing.T) {
+	t.Setenv(EnvToken, "")
 	args := []string{
 		"--isolated",
 		"--headed",
@@ -241,16 +260,26 @@ func TestParseFlagsErrors(t *testing.T) {
 			args:    []string{"--does-not-exist"},
 			wantErr: "flag provided but not defined",
 		},
+		{
+			name:    "token is not a CLI flag",
+			args:    []string{"--token", strings.Repeat("a", MinTokenLength)},
+			wantErr: "flag provided but not defined",
+		},
+		{
+			name:    "tailcat-key with local-only",
+			args:    []string{"--local-only", "--tailcat-key", "default"},
+			wantErr: "--tailcat-key cannot be used with --local-only",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ParseFlags(tc.args)
+			_, err := ParseFlagsWithEnv(tc.args, emptyEnv)
 			if err == nil {
-				t.Fatalf("ParseFlags(%v) succeeded, want error containing %q", tc.args, tc.wantErr)
+				t.Fatalf("ParseFlagsWithEnv(%v) succeeded, want error containing %q", tc.args, tc.wantErr)
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("ParseFlags(%v) error = %q, want substring %q", tc.args, err.Error(), tc.wantErr)
+				t.Errorf("ParseFlagsWithEnv(%v) error = %q, want substring %q", tc.args, err.Error(), tc.wantErr)
 			}
 		})
 	}
@@ -300,6 +329,21 @@ func TestConfigValidateDirect(t *testing.T) {
 			mutate:  func(c *Config) { c.Session = "" },
 			wantErr: "session ID cannot be empty",
 		},
+		{
+			name:    "tailcat-key with local-only",
+			mutate:  func(c *Config) { c.LocalOnly = true; c.TailcatKey = "default" },
+			wantErr: "--tailcat-key cannot be used with --local-only",
+		},
+		{
+			name:    "token too short",
+			mutate:  func(c *Config) { c.Token = strings.Repeat("a", MinTokenLength-1) },
+			wantErr: "TAIL_AGENT_BROWSER_TOKEN must be at least 32 characters",
+		},
+		{
+			name:    "token with whitespace",
+			mutate:  func(c *Config) { c.Token = strings.Repeat("a", 16) + " " + strings.Repeat("b", 16) },
+			wantErr: "must not contain whitespace",
+		},
 	}
 
 	for _, tc := range invalidCases {
@@ -312,6 +356,148 @@ func TestConfigValidateDirect(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("Validate() error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseFlagsWithEnvPersistentAndToken(t *testing.T) {
+	validToken := strings.Repeat("a1", MinTokenLength/2)
+
+	t.Run("persistent with tailcat-key and env token", func(t *testing.T) {
+		cfg, err := ParseFlagsWithEnv(
+			[]string{"--persistent", "--tailcat-key", "  my-key  "},
+			mapEnv(map[string]string{EnvToken: "  " + validToken + "\n"}),
+		)
+		if err != nil {
+			t.Fatalf("ParseFlagsWithEnv returned unexpected error: %v", err)
+		}
+		if !cfg.Persistent {
+			t.Errorf("Persistent = false, want true")
+		}
+		if cfg.TailcatKey != "my-key" {
+			t.Errorf("TailcatKey = %q, want %q", cfg.TailcatKey, "my-key")
+		}
+		if cfg.Token != validToken {
+			t.Errorf("Token = %q, want %q", cfg.Token, validToken)
+		}
+		if warnings := cfg.Warnings(); len(warnings) != 0 {
+			t.Errorf("Warnings() = %v, want empty", warnings)
+		}
+	})
+
+	t.Run("ParseFlags reads os env token", func(t *testing.T) {
+		t.Setenv(EnvToken, validToken)
+		cfg, err := ParseFlags([]string{"--persistent", "--tailcat-key", "/tmp/k.private.json"})
+		if err != nil {
+			t.Fatalf("ParseFlags returned unexpected error: %v", err)
+		}
+		if cfg.Token != validToken {
+			t.Errorf("Token = %q, want %q", cfg.Token, validToken)
+		}
+		if cfg.TailcatKey != "/tmp/k.private.json" {
+			t.Errorf("TailcatKey = %q, want %q", cfg.TailcatKey, "/tmp/k.private.json")
+		}
+	})
+
+	t.Run("nil getenv is safe", func(t *testing.T) {
+		cfg, err := ParseFlagsWithEnv(nil, nil)
+		if err != nil {
+			t.Fatalf("ParseFlagsWithEnv(nil, nil) returned unexpected error: %v", err)
+		}
+		if cfg.Token != "" {
+			t.Errorf("Token = %q, want empty", cfg.Token)
+		}
+	})
+
+	t.Run("short env token fails validation", func(t *testing.T) {
+		_, err := ParseFlagsWithEnv(nil, mapEnv(map[string]string{EnvToken: "too-short"}))
+		if err == nil {
+			t.Fatal("expected error for short token, got nil")
+		}
+		if !strings.Contains(err.Error(), "TAIL_AGENT_BROWSER_TOKEN must be at least 32 characters") {
+			t.Errorf("error = %q, want length error", err.Error())
+		}
+		if !strings.Contains(err.Error(), "openssl rand -hex 32") {
+			t.Errorf("error = %q, want generation tip", err.Error())
+		}
+	})
+
+	t.Run("exact min length token succeeds", func(t *testing.T) {
+		tok := strings.Repeat("x", MinTokenLength)
+		cfg, err := ParseFlagsWithEnv(nil, mapEnv(map[string]string{EnvToken: tok}))
+		if err != nil {
+			t.Fatalf("ParseFlagsWithEnv failed for 32-char token: %v", err)
+		}
+		if cfg.Token != tok {
+			t.Errorf("Token = %q, want %q", cfg.Token, tok)
+		}
+	})
+}
+
+func TestConfigPersistentWarnings(t *testing.T) {
+	validToken := strings.Repeat("b", MinTokenLength)
+
+	tests := []struct {
+		name        string
+		args        []string
+		env         map[string]string
+		wantSubstrs []string
+	}{
+		{
+			name: "persistent without token or tailcat-key warns on both",
+			args: []string{"--persistent"},
+			wantSubstrs: []string{
+				EnvToken,
+				"--tailcat-key",
+			},
+		},
+		{
+			name: "persistent local-only without token warns only on token",
+			args: []string{"--persistent", "--local-only"},
+			wantSubstrs: []string{
+				EnvToken,
+			},
+		},
+		{
+			name: "persistent local-only with token has no warnings",
+			args: []string{"--persistent", "--local-only"},
+			env:  map[string]string{EnvToken: validToken},
+		},
+		{
+			name: "persistent with confirm-actions warns about interactive terminal",
+			args: []string{"--persistent", "--tailcat-key", "default", "--confirm-actions", "destructive"},
+			env:  map[string]string{EnvToken: validToken},
+			wantSubstrs: []string{
+				"--confirm-actions",
+			},
+		},
+		{
+			name: "persistent with confirm-actions all and headed in attach emits all warnings",
+			args: []string{"--persistent", "--headed", "--confirm-actions", "all"},
+			wantSubstrs: []string{
+				"--headed",
+				EnvToken,
+				"--tailcat-key",
+				"--confirm-actions",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseFlagsWithEnv(tc.args, mapEnv(tc.env))
+			if err != nil {
+				t.Fatalf("ParseFlagsWithEnv(%v) failed: %v", tc.args, err)
+			}
+			warnings := cfg.Warnings()
+			if len(warnings) != len(tc.wantSubstrs) {
+				t.Fatalf("Warnings() count = %d (%v), want %d (%v)", len(warnings), warnings, len(tc.wantSubstrs), tc.wantSubstrs)
+			}
+			for i, substr := range tc.wantSubstrs {
+				if !strings.Contains(warnings[i], substr) {
+					t.Errorf("Warnings()[%d] = %q, want substring %q", i, warnings[i], substr)
+				}
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -98,12 +99,14 @@ func (b *stubBrowser) Detach(ctx context.Context) error {
 }
 
 type stubTunnel struct {
-	startErr  error
-	started   atomic.Bool
-	closed    atomic.Bool
-	localAddr string
-	onClose   func(localAddr string)
-	mu        sync.Mutex
+	startErr     error
+	startAddr    string
+	started      atomic.Bool
+	closed       atomic.Bool
+	localAddr    string
+	onClose      func(localAddr string)
+	healthStatus atomic.Value
+	mu           sync.Mutex
 }
 
 func (t *stubTunnel) Start(ctx context.Context, localAddr string) (tunnel.Endpoint, error) {
@@ -112,18 +115,33 @@ func (t *stubTunnel) Start(ctx context.Context, localAddr string) (tunnel.Endpoi
 	}
 	t.mu.Lock()
 	t.localAddr = localAddr
+	addr := t.startAddr
+	if addr == "" {
+		addr = "tcfake123"
+	}
 	t.mu.Unlock()
+	if t.healthStatus.Load() == nil {
+		t.healthStatus.Store(tunnel.HealthOK)
+	}
 	t.started.Store(true)
 	return tunnel.Endpoint{
-		Address:            "tcfake123",
-		BaseURL:            "http://tcfake123",
+		Address:            addr,
+		BaseURL:            "http://" + addr,
 		CurlPrefix:         "tailcat socks curl -s",
 		FallbackCurlPrefix: "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s",
 	}, nil
 }
 
+func (t *stubTunnel) HealthStatus() string {
+	if v := t.healthStatus.Load(); v != nil {
+		return v.(string)
+	}
+	return tunnel.HealthStopped
+}
+
 func (t *stubTunnel) Close() error {
 	t.closed.Store(true)
+	t.healthStatus.Store(tunnel.HealthStopped)
 	t.mu.Lock()
 	addr := t.localAddr
 	fn := t.onClose
@@ -156,6 +174,7 @@ func (e *stubExecutor) Start(ctx context.Context, name string, args []string, en
 type notifyingLogger struct {
 	supervise.Logger
 	bannerCh chan supervise.BannerInfo
+	infos    []string
 	warns    []string
 	mu       sync.Mutex
 }
@@ -168,12 +187,21 @@ func (l *notifyingLogger) PrintBanner(info supervise.BannerInfo) {
 	}
 }
 
+func (l *notifyingLogger) LogInfo(msg string) {
+	l.mu.Lock()
+	l.infos = append(l.infos, msg)
+	l.mu.Unlock()
+	l.Logger.LogInfo(msg)
+}
+
 func (l *notifyingLogger) LogWarn(msg string) {
 	l.mu.Lock()
 	l.warns = append(l.warns, msg)
 	l.mu.Unlock()
 	l.Logger.LogWarn(msg)
 }
+
+func emptyEnv(string) string { return "" }
 
 func TestRunFullLifecycleAndDetachTeardown(t *testing.T) {
 	var stdout bytes.Buffer
@@ -186,12 +214,13 @@ func TestRunFullLifecycleAndDetachTeardown(t *testing.T) {
 		stdin:  strings.NewReader(""),
 		stdout: &stdout,
 		stderr: &bytes.Buffer{},
+		getenv: emptyEnv,
 		isTTY:  func(io.Reader) bool { return false },
 		exec:   &stubExecutor{},
 		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
 			return br
 		},
-		newTunnel: func(exec execx.Executor, cfg config.Config) tunnel.Tunnel {
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
 			return tun
 		},
 		newAuth: func() (*security.Authenticator, error) {
@@ -310,12 +339,13 @@ func TestRunContextCancelSIGINTTeardown(t *testing.T) {
 		stdin:  strings.NewReader(""),
 		stdout: &stdout,
 		stderr: &bytes.Buffer{},
+		getenv: emptyEnv,
 		isTTY:  func(io.Reader) bool { return false },
 		exec:   &stubExecutor{},
 		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
 			return br
 		},
-		newTunnel: func(exec execx.Executor, cfg config.Config) tunnel.Tunnel {
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
 			return tun
 		},
 		newLogger: func(w io.Writer, noColor bool) supervise.Logger {
@@ -374,6 +404,7 @@ func TestRunPreflightFailure(t *testing.T) {
 		stdin:  strings.NewReader(""),
 		stdout: &bytes.Buffer{},
 		stderr: &bytes.Buffer{},
+		getenv: emptyEnv,
 		exec: &stubExecutor{
 			lookPathFn: func(file string) (string, error) {
 				if file == "agent-browser" {
@@ -385,7 +416,7 @@ func TestRunPreflightFailure(t *testing.T) {
 		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
 			return br
 		},
-		newTunnel: func(exec execx.Executor, cfg config.Config) tunnel.Tunnel {
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
 			return tun
 		},
 	}
@@ -411,11 +442,12 @@ func TestRunStartupRollbackOnTunnelAndBrowserErrors(t *testing.T) {
 			stdin:  strings.NewReader(""),
 			stdout: &bytes.Buffer{},
 			stderr: &bytes.Buffer{},
+			getenv: emptyEnv,
 			exec:   &stubExecutor{},
 			newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
 				return br
 			},
-			newTunnel: func(exec execx.Executor, cfg config.Config) tunnel.Tunnel {
+			newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
 				return tun
 			},
 		}
@@ -437,11 +469,12 @@ func TestRunStartupRollbackOnTunnelAndBrowserErrors(t *testing.T) {
 			stdin:  strings.NewReader(""),
 			stdout: &bytes.Buffer{},
 			stderr: &bytes.Buffer{},
+			getenv: emptyEnv,
 			exec:   &stubExecutor{},
 			newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
 				return br
 			},
-			newTunnel: func(exec execx.Executor, cfg config.Config) tunnel.Tunnel {
+			newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
 				return tun
 			},
 		}
@@ -461,12 +494,20 @@ func TestRunHelpFlagAndConfigWarnings(t *testing.T) {
 	err := run(context.Background(), []string{"--help"}, runtimeDeps{
 		stdout: &stdout,
 		stderr: &bytes.Buffer{},
+		getenv: emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("--help returned error: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "Usage: tail-agent-browser") {
-		t.Fatalf("expected usage output, got:\n%s", stdout.String())
+	for _, want := range []string{
+		"Usage: tail-agent-browser",
+		"--persistent",
+		"--tailcat-key",
+		"TAIL_AGENT_BROWSER_TOKEN",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("expected usage output to contain %q, got:\n%s", want, stdout.String())
+		}
 	}
 
 	// Verify config warnings are emitted via Logger.LogWarn (--headed in attach mode).
@@ -478,6 +519,7 @@ func TestRunHelpFlagAndConfigWarnings(t *testing.T) {
 	err = run(context.Background(), []string{"--attach", "--headed"}, runtimeDeps{
 		stdout: &warnOut,
 		stderr: &bytes.Buffer{},
+		getenv: emptyEnv,
 		preflightCheck: func(ctx context.Context, exec execx.Executor, cfg config.Config, opts preflight.Options) error {
 			return fmt.Errorf("stop after warning")
 		},
@@ -499,12 +541,12 @@ func TestRunHelpFlagAndConfigWarnings(t *testing.T) {
 func TestDefaultTunnelSelection(t *testing.T) {
 	deps := defaultRuntimeDeps()
 
-	localTun := deps.newTunnel(&stubExecutor{}, config.Config{LocalOnly: true})
+	localTun := deps.newTunnel(&stubExecutor{}, config.Config{LocalOnly: true}, tunnel.TailcatOptions{})
 	if _, ok := localTun.(*tunnel.LocalTunnel); !ok {
 		t.Fatalf("expected *tunnel.LocalTunnel for --local-only, got %T", localTun)
 	}
 
-	remoteTun := deps.newTunnel(&stubExecutor{}, config.Config{LocalOnly: false})
+	remoteTun := deps.newTunnel(&stubExecutor{}, config.Config{LocalOnly: false}, tunnel.TailcatOptions{})
 	if _, ok := remoteTun.(*tunnel.TailcatTunnel); !ok {
 		t.Fatalf("expected *tunnel.TailcatTunnel by default, got %T", remoteTun)
 	}
@@ -552,12 +594,13 @@ func TestRunDetachShutdownOrderAndDrain(t *testing.T) {
 		stdin:  strings.NewReader(""),
 		stdout: &bytes.Buffer{},
 		stderr: &bytes.Buffer{},
+		getenv: emptyEnv,
 		isTTY:  func(io.Reader) bool { return false },
 		exec:   &stubExecutor{},
 		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
 			return br
 		},
-		newTunnel: func(exec execx.Executor, cfg config.Config) tunnel.Tunnel {
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
 			return tun
 		},
 		newAuth: func() (*security.Authenticator, error) {
@@ -636,5 +679,308 @@ func TestRunDetachShutdownOrderAndDrain(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("shutdown event order = %v, want %v", got, want)
 		}
+	}
+}
+
+func TestRunPersistentLifecycle(t *testing.T) {
+	const stableToken = "persistent-stable-token-0123456789abcdef"
+	const tailcatKey = "my-persistent-browser"
+
+	var (
+		stdout       bytes.Buffer
+		capturedOpts tunnel.TailcatOptions
+	)
+	br := &stubBrowser{}
+	tun := &stubTunnel{startAddr: "tcpersist123"}
+	bannerCh := make(chan supervise.BannerInfo, 1)
+
+	deps := runtimeDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &bytes.Buffer{},
+		getenv: func(k string) string {
+			if k == config.EnvToken {
+				return stableToken
+			}
+			return ""
+		},
+		isTTY: func(io.Reader) bool { return false },
+		exec:  &stubExecutor{},
+		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
+			return br
+		},
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
+			capturedOpts = opts
+			return tun
+		},
+		newLogger: func(w io.Writer, noColor bool) supervise.Logger {
+			return &notifyingLogger{
+				Logger:   supervise.NewTerminalLoggerWithColor(w, false),
+				bannerCh: bannerCh,
+			}
+		},
+		shutdownTimeout:  2 * time.Second,
+		detachDrainDelay: 10 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- run(ctx, []string{"--isolated", "--persistent", "--tailcat-key", tailcatKey, "--no-color", "--port", "0"}, deps)
+	}()
+
+	var banner supervise.BannerInfo
+	select {
+	case banner = <-bannerCh:
+	case err := <-runDone:
+		t.Fatalf("run exited prematurely: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for startup banner")
+	}
+
+	if !banner.Persistent || !banner.StableToken || banner.TailcatKey != tailcatKey || banner.Token != stableToken {
+		t.Fatalf("unexpected persistent banner info: %+v", banner)
+	}
+	if !capturedOpts.AutoReconnect || capturedOpts.Key != tailcatKey || capturedOpts.OnReconnect == nil || capturedOpts.OnEvent == nil {
+		t.Fatalf("unexpected TailcatOptions: %+v", capturedOpts)
+	}
+
+	doAuthed := func(method, path, token string) (*http.Response, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, "http://"+banner.LocalAddr+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(body)
+	}
+
+	// Wrong token -> 401.
+	resp, _ := doAuthed(http.MethodGet, "/health", "wrong-token")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /health wrong token: got %d, want 401", resp.StatusCode)
+	}
+
+	// GET /health with stable token -> 200.
+	resp, body := doAuthed(http.MethodGet, "/health", stableToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /health: got %d, want 200 (%s)", resp.StatusCode, body)
+	}
+	wantHealth := `{"ok":true,"mode":"isolated","persistent":true,"detached":false,"tunnel":"ok"}`
+	if body != wantHealth {
+		t.Fatalf("GET /health body = %s, want %s", body, wantHealth)
+	}
+
+	// Tunnel reconnecting -> GET /health returns 503.
+	tun.healthStatus.Store(tunnel.HealthReconnecting)
+	resp, body = doAuthed(http.MethodGet, "/health", stableToken)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /health reconnecting: got %d, want 503 (%s)", resp.StatusCode, body)
+	}
+	tun.healthStatus.Store(tunnel.HealthOK)
+
+	// GET /guide reflects persistent mode.
+	resp, guideBody := doAuthed(http.MethodGet, "/guide", stableToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /guide: got %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(guideBody, "Session: persistent") {
+		t.Fatalf("GET /guide missing persistent session line:\n%s", guideBody)
+	}
+
+	// POST /detach in persistent mode keeps session open and does not shut down.
+	resp, detachBody := doAuthed(http.MethodPost, "/detach", stableToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /detach: got %d, want 200 (%s)", resp.StatusCode, detachBody)
+	}
+	var detachResp struct {
+		OK         bool   `json:"ok"`
+		Detached   bool   `json:"detached"`
+		Persistent bool   `json:"persistent"`
+		Message    string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(detachBody), &detachResp); err != nil {
+		t.Fatalf("unmarshal detach body: %v", err)
+	}
+	if !detachResp.OK || detachResp.Detached || !detachResp.Persistent {
+		t.Fatalf("unexpected persistent detach response: %+v", detachResp)
+	}
+
+	select {
+	case err := <-runDone:
+		t.Fatalf("run must not exit after POST /detach in persistent mode (err=%v)", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if br.detached.Load() || tun.closed.Load() {
+		t.Fatalf("browser and tunnel must remain active after persistent POST /detach")
+	}
+
+	// Subsequent GET /state still succeeds.
+	resp, _ = doAuthed(http.MethodGet, "/state", stableToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /state after persistent POST /detach: got %d, want 200", resp.StatusCode)
+	}
+
+	// SIGINT (context cancel) performs clean full teardown.
+	cancel()
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("run returned error on SIGINT cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for graceful shutdown on cancel")
+	}
+
+	if !tun.closed.Load() {
+		t.Fatal("expected tunnel closed on SIGINT")
+	}
+	if !br.detached.Load() {
+		t.Fatal("expected browser detached on SIGINT")
+	}
+	if checkResp, err := http.Get("http://" + banner.LocalAddr + "/health"); err == nil {
+		_ = checkResp.Body.Close()
+		t.Fatal("expected HTTP server to be shut down after SIGINT")
+	}
+}
+
+func TestRunTunnelReconnectUpdatesGuide(t *testing.T) {
+	const stableToken = "reconnect-stable-token-0123456789abcdef"
+
+	var (
+		stdout       bytes.Buffer
+		capturedOpts tunnel.TailcatOptions
+	)
+	br := &stubBrowser{}
+	tun := &stubTunnel{startAddr: "tcinitial1"}
+	bannerCh := make(chan supervise.BannerInfo, 1)
+	nl := &notifyingLogger{
+		Logger:   supervise.NewTerminalLoggerWithColor(&stdout, false),
+		bannerCh: bannerCh,
+	}
+
+	deps := runtimeDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &bytes.Buffer{},
+		getenv: func(k string) string {
+			if k == config.EnvToken {
+				return stableToken
+			}
+			return ""
+		},
+		isTTY: func(io.Reader) bool { return false },
+		exec:  &stubExecutor{},
+		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
+			return br
+		},
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
+			capturedOpts = opts
+			return tun
+		},
+		newLogger: func(w io.Writer, noColor bool) supervise.Logger {
+			return nl
+		},
+		shutdownTimeout:  2 * time.Second,
+		detachDrainDelay: 10 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- run(ctx, []string{"--isolated", "--persistent", "--no-color", "--port", "0"}, deps)
+	}()
+
+	var banner supervise.BannerInfo
+	select {
+	case banner = <-bannerCh:
+	case err := <-runDone:
+		t.Fatalf("run exited prematurely: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for startup banner")
+	}
+
+	fetchGuide := func() string {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, "http://"+banner.LocalAddr+"/guide", nil)
+		req.Header.Set("Authorization", "Bearer "+stableToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /guide: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /guide status = %d, want 200", resp.StatusCode)
+		}
+		return string(body)
+	}
+
+	if initialGuide := fetchGuide(); !strings.Contains(initialGuide, "BASE='http://tcinitial1'") {
+		t.Fatalf("expected initial BASE URL in guide, got:\n%s", initialGuide)
+	}
+
+	// Simulate tunnel event + reconnect callback.
+	capturedOpts.OnEvent("tailcat exited unexpectedly; reconnecting in 2s")
+	capturedOpts.OnReconnect(tunnel.Endpoint{
+		Address:            "tcreconnected2",
+		BaseURL:            "http://tcreconnected2",
+		CurlPrefix:         "tailcat socks curl -s",
+		FallbackCurlPrefix: "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s",
+	})
+
+	if updatedGuide := fetchGuide(); !strings.Contains(updatedGuide, "BASE='http://tcreconnected2'") {
+		t.Fatalf("expected updated BASE URL in guide after OnReconnect, got:\n%s", updatedGuide)
+	}
+
+	nl.mu.Lock()
+	infos := append([]string(nil), nl.infos...)
+	warns := append([]string(nil), nl.warns...)
+	nl.mu.Unlock()
+
+	foundReconnectInfo := false
+	for _, msg := range infos {
+		if msg == "tailcat tunnel reconnected: http://tcreconnected2" {
+			foundReconnectInfo = true
+			break
+		}
+	}
+	if !foundReconnectInfo {
+		t.Fatalf("expected reconnect info log, got infos=%v", infos)
+	}
+
+	foundEventWarn := false
+	for _, msg := range warns {
+		if strings.Contains(msg, "reconnecting in 2s") {
+			foundEventWarn = true
+			break
+		}
+	}
+	if !foundEventWarn {
+		t.Fatalf("expected tunnel event warning log, got warns=%v", warns)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("run returned error on cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
 	}
 }

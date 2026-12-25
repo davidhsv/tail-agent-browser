@@ -7,8 +7,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strings"
+)
+
+const (
+	// EnvToken is the environment variable used to supply a stable Bearer token.
+	EnvToken = "TAIL_AGENT_BROWSER_TOKEN"
+	// MinTokenLength is the minimum accepted length for a configured Bearer token.
+	MinTokenLength = 32
 )
 
 // Mode controls how tail-agent-browser connects to a browser instance.
@@ -41,10 +49,18 @@ type Config struct {
 	ConfirmPatterns []string
 	NoColor         bool
 	Session         string
+	Persistent      bool
+	TailcatKey      string
+	Token           string
 }
 
-// ParseFlags parses CLI arguments into a validated Config.
+// ParseFlags parses CLI arguments and environment variables into a validated Config.
 func ParseFlags(args []string) (Config, error) {
+	return ParseFlagsWithEnv(args, os.Getenv)
+}
+
+// ParseFlagsWithEnv parses CLI arguments and reads environment variables via getenv into a validated Config.
+func ParseFlagsWithEnv(args []string, getenv func(string) string) (Config, error) {
 	fs := flag.NewFlagSet("tail-agent-browser", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -61,6 +77,8 @@ func ParseFlags(args []string) (Config, error) {
 		confirmPattern string
 		noColor        bool
 		session        string
+		persistent     bool
+		tailcatKey     string
 	)
 
 	fs.BoolVar(&attachFlag, "attach", true, "Attach to an existing Chrome browser (default)")
@@ -75,6 +93,8 @@ func ParseFlags(args []string) (Config, error) {
 	fs.StringVar(&confirmPattern, "confirm-pattern", "", "Comma-separated regex patterns requiring confirmation")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
 	fs.StringVar(&session, "session", "", "Explicit agent-browser session ID (auto-generated if empty)")
+	fs.BoolVar(&persistent, "persistent", false, "Keep session and bridge open across multiple agent runs (ignore POST /detach shutdown, auto-reconnect tunnel)")
+	fs.StringVar(&tailcatKey, "tailcat-key", "", "Persistent tailcat key name or file path (empty uses ephemeral --key=new)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -125,6 +145,11 @@ func ParseFlags(args []string) (Config, error) {
 		sessionID = generated
 	}
 
+	var token string
+	if getenv != nil {
+		token = strings.TrimSpace(getenv(EnvToken))
+	}
+
 	cfg := Config{
 		Mode:            mode,
 		CDP:             strings.TrimSpace(cdp),
@@ -137,6 +162,9 @@ func ParseFlags(args []string) (Config, error) {
 		ConfirmPatterns: parsedPatterns,
 		NoColor:         noColor,
 		Session:         sessionID,
+		Persistent:      persistent,
+		TailcatKey:      strings.TrimSpace(tailcatKey),
+		Token:           token,
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -156,6 +184,19 @@ func (c Config) Validate() error {
 
 	if c.CDP != "" && c.Mode == ModeIsolated {
 		return errors.New("--cdp cannot be used with --isolated")
+	}
+
+	if c.TailcatKey != "" && c.LocalOnly {
+		return errors.New("--tailcat-key cannot be used with --local-only")
+	}
+
+	if c.Token != "" {
+		if strings.ContainsAny(c.Token, " \t\r\n") {
+			return fmt.Errorf("%s must not contain whitespace", EnvToken)
+		}
+		if len(c.Token) < MinTokenLength {
+			return fmt.Errorf("%s must be at least %d characters (tip: generate with 'openssl rand -hex 32')", EnvToken, MinTokenLength)
+		}
 	}
 
 	if c.Port < 0 || c.Port > 65535 {
@@ -195,6 +236,15 @@ func (c Config) Warnings() []string {
 	var warnings []string
 	if c.Headed && c.Mode == ModeAttach {
 		warnings = append(warnings, "--headed has no effect in attach mode (use --isolated to launch a headed browser)")
+	}
+	if c.Persistent && c.Token == "" {
+		warnings = append(warnings, fmt.Sprintf("--persistent is using an ephemeral random token that will change on restart (set %s for a stable token)", EnvToken))
+	}
+	if c.Persistent && !c.LocalOnly && c.TailcatKey == "" {
+		warnings = append(warnings, "--persistent is using an ephemeral tailcat address that will change on restart (pass --tailcat-key for a stable address)")
+	}
+	if c.Persistent && c.ConfirmActions != ConfirmOff {
+		warnings = append(warnings, "--persistent with --confirm-actions requires an interactive terminal and will deny actions if running unattended")
 	}
 	return warnings
 }

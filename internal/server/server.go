@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/davidhsv/tail-agent-browser/internal/browser"
@@ -20,29 +22,35 @@ const maxJSONBodyBytes = 1 << 20 // 1 MiB
 
 // Options configures a Server instance.
 type Options struct {
-	Browser     browser.Browser
-	Auth        *security.Authenticator
-	Allowlist   *security.Allowlist
-	Confirmer   security.Confirmer
-	Logger      supervise.Logger
-	GuideParams guide.Params
-	OnDetach    func()
+	Browser      browser.Browser
+	Auth         *security.Authenticator
+	Allowlist    *security.Allowlist
+	Confirmer    security.Confirmer
+	Logger       supervise.Logger
+	GuideParams  guide.Params
+	OnDetach     func()
+	Persistent   bool
+	Mode         string
+	TunnelHealth func() string
 }
 
 // Server exposes the authenticated HTTP browser control API.
 type Server struct {
-	browser   browser.Browser
-	auth      *security.Authenticator
-	allowlist *security.Allowlist
-	confirmer security.Confirmer
-	logger    supervise.Logger
-	onDetach  func()
+	browser      browser.Browser
+	auth         *security.Authenticator
+	allowlist    *security.Allowlist
+	confirmer    security.Confirmer
+	logger       supervise.Logger
+	onDetach     func()
+	persistent   bool
+	mode         string
+	tunnelHealth func() string
 
 	guideMu     sync.RWMutex
 	guideParams guide.Params
 
 	cmdMu      sync.Mutex
-	detached   bool
+	detached   atomic.Bool
 	currentURL string
 
 	detachOnce sync.Once
@@ -56,19 +64,27 @@ type Server struct {
 
 // New creates a new Server with the provided options.
 func New(opts Options) *Server {
+	mode := strings.TrimSpace(opts.Mode)
+	if mode == "" {
+		mode = strings.TrimSpace(opts.GuideParams.Mode)
+	}
 	s := &Server{
-		browser:     opts.Browser,
-		auth:        opts.Auth,
-		allowlist:   opts.Allowlist,
-		confirmer:   opts.Confirmer,
-		logger:      opts.Logger,
-		guideParams: opts.GuideParams,
-		onDetach:    opts.OnDetach,
-		errCh:       make(chan error, 1),
+		browser:      opts.Browser,
+		auth:         opts.Auth,
+		allowlist:    opts.Allowlist,
+		confirmer:    opts.Confirmer,
+		logger:       opts.Logger,
+		guideParams:  opts.GuideParams,
+		onDetach:     opts.OnDetach,
+		persistent:   opts.Persistent,
+		mode:         mode,
+		tunnelHealth: opts.TunnelHealth,
+		errCh:        make(chan error, 1),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /guide", s.handleGuide)
+	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /state", s.handleState)
 	mux.HandleFunc("POST /open", s.handleOpen)
 	mux.HandleFunc("POST /click", s.handleClick)
@@ -163,10 +179,7 @@ func (s *Server) Err() <-chan error {
 }
 
 func (s *Server) isDetached() bool {
-	s.cmdMu.Lock()
-	detached := s.detached
-	s.cmdMu.Unlock()
-	return detached
+	return s.detached.Load()
 }
 
 func (s *Server) triggerDetach() {

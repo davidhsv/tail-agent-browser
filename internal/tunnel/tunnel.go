@@ -15,3 +15,16 @@ type Tunnel interface {
 	Start(ctx context.Context, localAddr string) (Endpoint, error)
 	Close() error
 }
+
+// Tunnel health status values returned by HealthReporter implementations.
+const (
+	HealthOK           = "ok"
+	HealthReconnecting = "reconnecting"
+	HealthStopped      = "stopped"
+	HealthLocal        = "local"
+)
+
+// HealthReporter optionally exposes the current health state of a Tunnel.
+type HealthReporter interface {
+	HealthStatus() string
+}

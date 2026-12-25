@@ -19,6 +19,7 @@ func TestRenderTailcatWithRestrictions(t *testing.T) {
 	mustContain := []string{
 		"# tail-agent-browser — Remote Browser Control Guide",
 		"Mode: attach",
+		"Session: ephemeral",
 		"Allowed domains: example.com, *.docs.example.com",
 		"Confirmation gate: destructive",
 		`CALL='tailcat socks curl -s -H "Authorization: Bearer deadbeef1234"'`,
@@ -29,6 +30,8 @@ func TestRenderTailcatWithRestrictions(t *testing.T) {
 		"GET /state?diff=true",
 		"## Endpoints",
 		"GET /guide",
+		"- GET /health — Bridge, session, and tunnel health status",
+		`  $CALL "$BASE/health"`,
 		"GET /state[?diff=true][&depth=N][&selector=CSS][&format=json]",
 		"GET /screenshot",
 		"GET /debug/console",
@@ -58,6 +61,44 @@ func TestRenderTailcatWithRestrictions(t *testing.T) {
 
 	if strings.Contains(out, "tailbrowser") {
 		t.Errorf("guide output must not reference legacy name 'tailbrowser'")
+	}
+	if strings.Contains(out, "7. Persistent session:") {
+		t.Errorf("ephemeral guide must not include persistent session rule 7")
+	}
+	if strings.Contains(out, "No-op in persistent mode") {
+		t.Errorf("ephemeral guide must not describe POST /detach as persistent no-op")
+	}
+}
+
+func TestRenderPersistentMode(t *testing.T) {
+	out := Render(Params{
+		Mode:        "attach",
+		BaseURL:     "http://tcStableHost123",
+		CurlPrefix:  "tailcat socks curl -s",
+		Token:       "stable-tok",
+		ConfirmMode: "off",
+		Persistent:  true,
+	})
+
+	mustContain := []string{
+		"Mode: attach",
+		"Session: persistent (stays open across agent runs — do NOT detach)",
+		"- GET /health — Bridge, session, and tunnel health status",
+		`  $CALL "$BASE/health"`,
+		"- POST /detach — No-op in persistent mode; leave the session open when done so subsequent agent runs can reuse it",
+		"7. Persistent session: do NOT close tabs you did not open or try to shut down the bridge — leave the session open for subsequent runs.",
+	}
+	for _, needle := range mustContain {
+		if !strings.Contains(out, needle) {
+			t.Errorf("persistent guide missing expected text %q\n--- output ---\n%s", needle, out)
+		}
+	}
+
+	if strings.Contains(out, "Session: ephemeral") {
+		t.Errorf("persistent guide must not say Session: ephemeral")
+	}
+	if strings.Contains(out, "End the session and shut down the bridge") {
+		t.Errorf("persistent guide must not describe POST /detach as shutting down the bridge")
 	}
 }
 

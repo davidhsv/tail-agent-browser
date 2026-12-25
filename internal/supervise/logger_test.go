@@ -28,6 +28,8 @@ func TestTerminalLogger_PrintBanner_TailcatWithFallback(t *testing.T) {
 	wantSubstrings := []string{
 		"tail-agent-browser",
 		"attach",
+		"Session:",
+		"ephemeral",
 		"127.0.0.1:43210",
 		"any (http/https only)",
 		"ask",
@@ -43,6 +45,54 @@ func TestTerminalLogger_PrintBanner_TailcatWithFallback(t *testing.T) {
 	}
 	if strings.Contains(out, "\x1b[") {
 		t.Errorf("plain banner unexpectedly contains ANSI escape sequences:\n%q", out)
+	}
+	if strings.Contains(out, "TAIL_AGENT_BROWSER_TOKEN") {
+		t.Errorf("ephemeral banner without StableToken should not mention TAIL_AGENT_BROWSER_TOKEN:\n%s", out)
+	}
+	if strings.Contains(out, "persistent key:") {
+		t.Errorf("banner without TailcatKey should not include persistent key line:\n%s", out)
+	}
+}
+
+func TestTerminalLogger_PrintBanner_PersistentWithStableTokenAndKey(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewTerminalLoggerWithColor(&buf, false)
+
+	logger.PrintBanner(BannerInfo{
+		Mode:               "attach",
+		LocalAddr:          "127.0.0.1:43210",
+		BaseURL:            "http://tcStableAddr999",
+		CurlPrefix:         "tailcat socks curl -s",
+		FallbackCurlPrefix: "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s",
+		Token:              "my-stable-secret",
+		AllowDomains:       []string{"example.com"},
+		ConfirmMode:        "off",
+		Persistent:         true,
+		StableToken:        true,
+		TailcatKey:         "browser-key-1",
+	})
+
+	out := buf.String()
+	wantSubstrings := []string{
+		"tail-agent-browser",
+		"attach",
+		"persistent (stays open across agent runs; POST /detach is a no-op)",
+		"127.0.0.1:43210",
+		"tailcat (persistent key: browser-key-1)",
+		"Bearer token from TAIL_AGENT_BROWSER_TOKEN",
+		"example.com",
+		"off",
+		`tailcat socks curl -s -H "Authorization: Bearer my-stable-secret" http://tcStableAddr999/guide`,
+		`go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s -H "Authorization: Bearer my-stable-secret" http://tcStableAddr999/guide`,
+		"Press Ctrl+C at any time to detach and shut down.",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(out, want) {
+			t.Errorf("persistent banner missing %q\nfull output:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "ephemeral") {
+		t.Errorf("persistent banner should not contain 'ephemeral':\n%s", out)
 	}
 }
 

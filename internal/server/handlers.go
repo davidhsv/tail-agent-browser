@@ -14,6 +14,7 @@ import (
 	"github.com/davidhsv/tail-agent-browser/internal/browser"
 	"github.com/davidhsv/tail-agent-browser/internal/guide"
 	"github.com/davidhsv/tail-agent-browser/internal/security"
+	"github.com/davidhsv/tail-agent-browser/internal/tunnel"
 )
 
 type openRequest struct {
@@ -41,11 +42,48 @@ type stateJSONResponse struct {
 	Content string `json:"content"`
 }
 
+type healthResponse struct {
+	OK         bool   `json:"ok"`
+	Mode       string `json:"mode"`
+	Persistent bool   `json:"persistent"`
+	Detached   bool   `json:"detached"`
+	Tunnel     string `json:"tunnel"`
+}
+
+type persistentDetachResponse struct {
+	OK         bool   `json:"ok"`
+	Detached   bool   `json:"detached"`
+	Persistent bool   `json:"persistent"`
+	Message    string `json:"message"`
+}
+
 func (s *Server) handleGuide(w http.ResponseWriter, r *http.Request) {
 	rendered := guide.Render(s.getGuideParams())
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, rendered)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	detached := s.isDetached()
+	tunnelStatus := tunnel.HealthOK
+	if s.tunnelHealth != nil {
+		tunnelStatus = s.tunnelHealth()
+	}
+
+	ok := !detached && (tunnelStatus == tunnel.HealthOK || tunnelStatus == tunnel.HealthLocal)
+	status := http.StatusOK
+	if !ok {
+		status = http.StatusServiceUnavailable
+	}
+
+	writeJSON(w, status, healthResponse{
+		OK:         ok,
+		Mode:       s.mode,
+		Persistent: s.persistent,
+		Detached:   detached,
+		Tunnel:     tunnelStatus,
+	})
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
@@ -86,7 +124,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.cmdMu.Lock()
-	if s.detached {
+	if s.detached.Load() {
 		s.cmdMu.Unlock()
 		writeError(w, r, http.StatusGone, "session detached")
 		return
@@ -182,7 +220,7 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 	s.cmdMu.Lock()
 	defer s.cmdMu.Unlock()
 
-	if s.detached {
+	if s.detached.Load() {
 		writeError(w, r, http.StatusGone, "session detached")
 		return
 	}
@@ -238,7 +276,7 @@ func (s *Server) handleClick(w http.ResponseWriter, r *http.Request) {
 	s.cmdMu.Lock()
 	defer s.cmdMu.Unlock()
 
-	if s.detached {
+	if s.detached.Load() {
 		writeError(w, r, http.StatusGone, "session detached")
 		return
 	}
@@ -287,7 +325,7 @@ func (s *Server) handleFill(w http.ResponseWriter, r *http.Request) {
 	s.cmdMu.Lock()
 	defer s.cmdMu.Unlock()
 
-	if s.detached {
+	if s.detached.Load() {
 		writeError(w, r, http.StatusGone, "session detached")
 		return
 	}
@@ -335,7 +373,7 @@ func (s *Server) handlePress(w http.ResponseWriter, r *http.Request) {
 	s.cmdMu.Lock()
 	defer s.cmdMu.Unlock()
 
-	if s.detached {
+	if s.detached.Load() {
 		writeError(w, r, http.StatusGone, "session detached")
 		return
 	}
@@ -388,7 +426,7 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 	s.cmdMu.Lock()
 	defer s.cmdMu.Unlock()
 
-	if s.detached {
+	if s.detached.Load() {
 		writeError(w, r, http.StatusGone, "session detached")
 		return
 	}
@@ -437,7 +475,7 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 	s.cmdMu.Lock()
 	defer s.cmdMu.Unlock()
 
-	if s.detached {
+	if s.detached.Load() {
 		writeError(w, r, http.StatusGone, "session detached")
 		return
 	}
@@ -477,7 +515,7 @@ func (s *Server) handleDialog(w http.ResponseWriter, r *http.Request) {
 	s.cmdMu.Lock()
 	defer s.cmdMu.Unlock()
 
-	if s.detached {
+	if s.detached.Load() {
 		writeError(w, r, http.StatusGone, "session detached")
 		return
 	}
@@ -512,7 +550,7 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.cmdMu.Lock()
-	if s.detached {
+	if s.detached.Load() {
 		s.cmdMu.Unlock()
 		writeError(w, r, http.StatusGone, "session detached")
 		return
@@ -537,7 +575,7 @@ func (s *Server) handleDebugConsole(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.cmdMu.Lock()
-	if s.detached {
+	if s.detached.Load() {
 		s.cmdMu.Unlock()
 		writeError(w, r, http.StatusGone, "session detached")
 		return
@@ -576,7 +614,7 @@ func (s *Server) handleDebugNetwork(w http.ResponseWriter, r *http.Request) {
 	setLogDetail(r, formatNetworkDetail(opts))
 
 	s.cmdMu.Lock()
-	if s.detached {
+	if s.detached.Load() {
 		s.cmdMu.Unlock()
 		writeError(w, r, http.StatusGone, "session detached")
 		return
@@ -601,14 +639,24 @@ func (s *Server) handleDebugNetwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDetach(w http.ResponseWriter, r *http.Request) {
+	if s.persistent {
+		writeJSON(w, http.StatusOK, persistentDetachResponse{
+			OK:         true,
+			Detached:   false,
+			Persistent: true,
+			Message:    "persistent mode enabled; session remains open",
+		})
+		return
+	}
+
 	s.cmdMu.Lock()
-	if !s.detached {
+	if !s.detached.Load() {
 		if err := s.browser.Detach(r.Context()); err != nil {
 			s.cmdMu.Unlock()
 			s.writeBrowserError(w, r, err)
 			return
 		}
-		s.detached = true
+		s.detached.Store(true)
 	}
 	s.cmdMu.Unlock()
 

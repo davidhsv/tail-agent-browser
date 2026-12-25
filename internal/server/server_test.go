@@ -21,6 +21,7 @@ import (
 	"github.com/davidhsv/tail-agent-browser/internal/guide"
 	"github.com/davidhsv/tail-agent-browser/internal/security"
 	"github.com/davidhsv/tail-agent-browser/internal/supervise"
+	"github.com/davidhsv/tail-agent-browser/internal/tunnel"
 )
 
 type fakeBrowser struct {
@@ -1005,5 +1006,188 @@ func TestStartAndShutdown(t *testing.T) {
 	defer cancel()
 	if err := s.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
+	}
+}
+
+func TestHealthEndpointStatesAndAuth(t *testing.T) {
+	var tunnelStatus atomic.Value
+	tunnelStatus.Store(tunnel.HealthOK)
+
+	br := &fakeBrowser{}
+	s, _ := newTestServer(t, br, func(o *Options) {
+		o.Mode = "attach"
+		o.Persistent = false
+		o.TunnelHealth = func() string {
+			return tunnelStatus.Load().(string)
+		}
+	})
+
+	// Unauthenticated -> 401.
+	rec := doReq(s, http.MethodGet, "/health", "", false)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /health unauthenticated: got %d, want 401", rec.Code)
+	}
+
+	// Healthy ("ok") -> 200.
+	rec = doReq(s, http.MethodGet, "/health", "", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health ok: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	wantOK := `{"ok":true,"mode":"attach","persistent":false,"detached":false,"tunnel":"ok"}`
+	if rec.Body.String() != wantOK {
+		t.Fatalf("GET /health ok body = %s, want %s", rec.Body.String(), wantOK)
+	}
+
+	// Healthy ("local") -> 200.
+	tunnelStatus.Store(tunnel.HealthLocal)
+	rec = doReq(s, http.MethodGet, "/health", "", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health local: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var hr healthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &hr); err != nil {
+		t.Fatalf("unmarshal health local: %v", err)
+	}
+	if !hr.OK || hr.Tunnel != tunnel.HealthLocal || hr.Detached || hr.Persistent || hr.Mode != "attach" {
+		t.Fatalf("unexpected health local response: %+v", hr)
+	}
+
+	// Reconnecting -> 503.
+	tunnelStatus.Store(tunnel.HealthReconnecting)
+	rec = doReq(s, http.MethodGet, "/health", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /health reconnecting: got %d, want 503 (%s)", rec.Code, rec.Body.String())
+	}
+	wantRecon := `{"ok":false,"mode":"attach","persistent":false,"detached":false,"tunnel":"reconnecting"}`
+	if rec.Body.String() != wantRecon {
+		t.Fatalf("GET /health reconnecting body = %s, want %s", rec.Body.String(), wantRecon)
+	}
+
+	// Stopped -> 503.
+	tunnelStatus.Store(tunnel.HealthStopped)
+	rec = doReq(s, http.MethodGet, "/health", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /health stopped: got %d, want 503", rec.Code)
+	}
+
+	// Back to ok, then detach -> 503 with detached:true.
+	tunnelStatus.Store(tunnel.HealthOK)
+	if dRec := doReq(s, http.MethodPost, "/detach", "", true); dRec.Code != http.StatusOK {
+		t.Fatalf("POST /detach: got %d, want 200", dRec.Code)
+	}
+	rec = doReq(s, http.MethodGet, "/health", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /health after detach: got %d, want 503 (%s)", rec.Code, rec.Body.String())
+	}
+	wantDetached := `{"ok":false,"mode":"attach","persistent":false,"detached":true,"tunnel":"ok"}`
+	if rec.Body.String() != wantDetached {
+		t.Fatalf("GET /health detached body = %s, want %s", rec.Body.String(), wantDetached)
+	}
+
+	// Nil TunnelHealth defaults to "ok".
+	sDefault, _ := newTestServer(t, &fakeBrowser{}, func(o *Options) {
+		o.Mode = "isolated"
+		o.Persistent = true
+		o.TunnelHealth = nil
+	})
+	rec = doReq(sDefault, http.MethodGet, "/health", "", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health default tunnelHealth: got %d, want 200", rec.Code)
+	}
+	wantDefault := `{"ok":true,"mode":"isolated","persistent":true,"detached":false,"tunnel":"ok"}`
+	if rec.Body.String() != wantDefault {
+		t.Fatalf("GET /health default body = %s, want %s", rec.Body.String(), wantDefault)
+	}
+}
+
+func TestHealthEndpointIsLockFree(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	br := &fakeBrowser{
+		waitFn: func(ctx context.Context, req browser.WaitRequest) (browser.ActionResult, error) {
+			close(entered)
+			<-release
+			return browser.ActionResult{OK: true}, nil
+		},
+	}
+
+	s, _ := newTestServer(t, br, func(o *Options) {
+		o.Mode = "attach"
+		o.Persistent = true
+		o.TunnelHealth = func() string { return tunnel.HealthOK }
+	})
+
+	waitDone := make(chan int, 1)
+	go func() {
+		rec := doReq(s, http.MethodPost, "/wait", `{"load":"networkidle"}`, true)
+		waitDone <- rec.Code
+	}()
+
+	<-entered
+
+	// GET /health must return immediately even while POST /wait holds cmdMu.
+	healthDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		healthDone <- doReq(s, http.MethodGet, "/health", "", true)
+	}()
+
+	select {
+	case rec := <-healthDone:
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /health while cmdMu held: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(release)
+		t.Fatal("GET /health blocked on cmdMu while POST /wait was running")
+	}
+
+	close(release)
+	if code := <-waitDone; code != http.StatusOK {
+		t.Fatalf("POST /wait failed: got %d, want 200", code)
+	}
+}
+
+func TestDetachInPersistentModeIsNoOp(t *testing.T) {
+	var onDetachCalls atomic.Int32
+	br := &fakeBrowser{}
+	s, _ := newTestServer(t, br, func(o *Options) {
+		o.Persistent = true
+		o.Mode = "attach"
+		o.OnDetach = func() {
+			onDetachCalls.Add(1)
+		}
+	})
+
+	rec := doReq(s, http.MethodPost, "/detach", "", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /detach persistent: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	wantBody := `{"ok":true,"detached":false,"persistent":true,"message":"persistent mode enabled; session remains open"}`
+	if rec.Body.String() != wantBody {
+		t.Fatalf("POST /detach persistent body = %s, want %s", rec.Body.String(), wantBody)
+	}
+	if conn := rec.Header().Get("Connection"); conn == "close" {
+		t.Fatalf("POST /detach persistent should not set Connection: close")
+	}
+	if br.detachCount.Load() != 0 {
+		t.Fatalf("Browser.Detach must not be called in persistent mode, got %d calls", br.detachCount.Load())
+	}
+	if onDetachCalls.Load() != 0 {
+		t.Fatalf("OnDetach must not be called in persistent mode, got %d calls", onDetachCalls.Load())
+	}
+
+	// Subsequent GET /state and GET /health must continue working normally.
+	stateRec := doReq(s, http.MethodGet, "/state", "", true)
+	if stateRec.Code != http.StatusOK {
+		t.Fatalf("GET /state after persistent detach: got %d, want 200 (%s)", stateRec.Code, stateRec.Body.String())
+	}
+	healthRec := doReq(s, http.MethodGet, "/health", "", true)
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("GET /health after persistent detach: got %d, want 200 (%s)", healthRec.Code, healthRec.Body.String())
+	}
+	wantHealth := `{"ok":true,"mode":"attach","persistent":true,"detached":false,"tunnel":"ok"}`
+	if healthRec.Body.String() != wantHealth {
+		t.Fatalf("GET /health after persistent detach = %s, want %s", healthRec.Body.String(), wantHealth)
 	}
 }

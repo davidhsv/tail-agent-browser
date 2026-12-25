@@ -23,6 +23,9 @@ type BannerInfo struct {
 	Token              string
 	AllowDomains       []string
 	ConfirmMode        string
+	Persistent         bool
+	StableToken        bool
+	TailcatKey         string
 }
 
 // Logger renders the startup banner, live request events, and status messages.

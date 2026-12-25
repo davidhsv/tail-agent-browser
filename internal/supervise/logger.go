@@ -84,8 +84,20 @@ func (l *TerminalLogger) PrintBanner(info BannerInfo) {
 	b.WriteString(l.style(ansiDim, divider))
 	b.WriteByte('\n')
 
+	sessionMode := "ephemeral"
+	if info.Persistent {
+		sessionMode = "persistent (stays open across agent runs; POST /detach is a no-op)"
+	}
+
 	fmt.Fprintf(&b, "  %s %s\n", l.style(ansiDim, "Mode:         "), mode)
+	fmt.Fprintf(&b, "  %s %s\n", l.style(ansiDim, "Session:      "), sessionMode)
 	fmt.Fprintf(&b, "  %s %s\n", l.style(ansiDim, "Local:        "), info.LocalAddr)
+	if tailcatKey := strings.TrimSpace(info.TailcatKey); tailcatKey != "" {
+		fmt.Fprintf(&b, "  %s %s\n", l.style(ansiDim, "Tunnel:       "), fmt.Sprintf("tailcat (persistent key: %s)", tailcatKey))
+	}
+	if info.StableToken {
+		fmt.Fprintf(&b, "  %s %s\n", l.style(ansiDim, "Auth:         "), "Bearer token from TAIL_AGENT_BROWSER_TOKEN")
+	}
 	fmt.Fprintf(&b, "  %s %s\n", l.style(ansiDim, "Allow domains:"), allowDomains)
 	fmt.Fprintf(&b, "  %s %s\n", l.style(ansiDim, "Confirm mode: "), confirmMode)
 	b.WriteByte('\n')
