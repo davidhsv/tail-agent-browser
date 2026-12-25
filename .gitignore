@@ -1,0 +1,17 @@
+# Binary output
+/tail-agent-browser
+dist/
+
+# Go build and test artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# OS files
+.DS_Store

@@ -1,0 +1,169 @@
+# tail-agent-browser
+
+Give a remote AI agent temporary, supervised access to your local Chrome browser (or an isolated headless browser) over a single ephemeral HTTP command. `tail-agent-browser` pairs the zero-friction `tailcat` + self-describing `/guide` workflow inspired by [boldsoftware/shoulder](https://github.com/boldsoftware/shoulder) with [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser) as the underlying automation engine. No MCP setup, no agent-side plugins, and no Tailscale account required.
+
+## Prerequisites
+
+- **Go 1.23+** (only required to install via `go install` or build from source)
+- **`agent-browser`** on `PATH`:
+  ```bash
+  npm install -g agent-browser
+  # or
+  brew install agent-browser
+  ```
+  If you plan to use `--isolated` mode, also install its managed browser binary:
+  ```bash
+  agent-browser install
+  ```
+- **`tailcat`** on `PATH` (optional when running with `--local-only`):
+  ```bash
+  brew install tailcat
+  # or
+  go install github.com/tailscale/tailcat/cmd/tailcat@latest
+  ```
+- **Chrome with remote debugging** (for default `--attach` mode):
+  - Enable remote debugging in Chrome at `chrome://inspect/#remote-debugging` (auto-discovered via `DevToolsActivePort`), **or**
+  - Launch Chrome with `--remote-debugging-port=9222` (auto-connect also probes `127.0.0.1:9222` and `127.0.0.1:9229`, or pass an explicit `--cdp` target).
+
+## Install & Quickstart
+
+Install directly with Go:
+
+```bash
+go install github.com/davidhsv/tail-agent-browser/cmd/tail-agent-browser@latest
+```
+
+Or build from source:
+
+```bash
+git clone https://github.com/davidhsv/tail-agent-browser.git
+cd tail-agent-browser
+go build ./cmd/tail-agent-browser
+```
+
+### Default attach mode
+
+Attach to your running Chrome browser on a dedicated pinned tab and open an ephemeral `tailcat` tunnel:
+
+```bash
+tail-agent-browser
+```
+
+On startup, `tail-agent-browser` prints a single ready-to-paste command for your remote agent:
+
+```bash
+tailcat socks curl -s -H "Authorization: Bearer <token>" http://<tc-addr>/guide
+```
+
+If `tailcat` is not installed on the remote agent, use the printed `go run` fallback:
+
+```bash
+go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s -H "Authorization: Bearer <token>" http://<tc-addr>/guide
+```
+
+Once the agent fetches `/guide`, it receives the full API instructions, live auth wrapper, and safety rules.
+
+### Common modes
+
+```bash
+# Launch a fresh isolated headless browser restricted to specific domains
+tail-agent-browser --isolated --allow-domains "example.com,*.github.com"
+
+# Bind only to 127.0.0.1 (no tailcat tunnel required)
+tail-agent-browser --local-only
+
+# Require local [y/N] confirmation before destructive or cross-host actions
+tail-agent-browser --confirm-actions destructive
+```
+
+## Architecture
+
+```text
+Remote AI Agent (any shell with curl)
+        │
+        │  Layer 4: GET /guide (self-describing plain-text API guide)
+        ▼
+  tailcat socks curl  ──►  Layer 3: Ephemeral tailcat tunnel (WireGuard + DERP, tc...)
+                                   │
+                                   ▼
+                           Layer 2: Local HTTP bridge (127.0.0.1:<port>)
+                                    • 256-bit Bearer auth + brute-force lockout
+                                    • Domain/scheme allowlist + confirmation gate
+                                    • Nonce content boundaries + terminal supervision
+                                    • Mutex-serialized browser execution
+                                   │
+                                   ▼
+                           Layer 1: agent-browser CLI (--session, --json, --content-boundaries)
+                                    • Attach mode (--auto-connect / --cdp + --pin-tab)
+                                    • Isolated mode (fresh headless/headed Chrome)
+```
+
+1. **Layer 1 — `agent-browser` Engine**: Executes browser actions over CDP in either `--attach` mode (existing Chrome with a dedicated pinned tab by default; detaches cleanly without closing your browser) or `--isolated` mode (fresh managed Chrome instance).
+2. **Layer 2 — Local HTTP Bridge**: Zero-dependency Go HTTP server bound strictly to `127.0.0.1`. Enforces Bearer authentication, URL validation, confirmation prompts, untrusted content framing, live terminal logging, and mutex serialization so concurrent requests never race.
+3. **Layer 3 — Ephemeral `tailcat` Tunnel**: Runs `tailcat --json serve --key=new 80:127.0.0.1:<port>` to expose the local bridge over an end-to-end encrypted WireGuard+DERP tunnel with a single-use `tc...` address (no Tailscale login or daemon needed). Skipped with `--local-only`.
+4. **Layer 4 — Self-Describing `GET /guide`**: Returns a concise plain-text playbook containing the session's `curl` helper, active restrictions, endpoint examples, and safety rules.
+
+## CLI Flags
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--attach` | `true` | Attach to an existing Chrome browser (mutually exclusive with `--isolated`). |
+| `--isolated` | `false` | Launch an isolated headless browser instance (mutually exclusive with `--attach`). |
+| `--cdp` | `""` | Explicit Chrome DevTools Protocol port, `host:port`, or `http(s)`/`ws(s)` URL (`--attach` mode only). |
+| `--headed` | `false` | Show the browser window in `--isolated` mode (warns and has no effect in `--attach` mode). |
+| `--no-pin-tab` | `false` | Do not pin actions to a dedicated tab (by default, attach mode pins a dedicated tab). |
+| `--local-only` | `false` | Bind only to `127.0.0.1` without starting a `tailcat` tunnel. |
+| `--port` | `0` | Local HTTP listen port (`0` selects an ephemeral port; range `0–65535`). |
+| `--allow-domains` | `""` | Comma-separated allowed hostnames or leading wildcard patterns (e.g. `example.com,*.github.com`). |
+| `--confirm-actions` | `off` | Interactive confirmation mode: `off`, `destructive`, or `all`. |
+| `--confirm-pattern` | `""` | Comma-separated regex patterns requiring confirmation (used with `--confirm-actions destructive`). |
+| `--no-color` | `false` | Disable ANSI color output (also honors the `NO_COLOR` environment variable). |
+| `--session` | auto | Explicit `agent-browser` session ID (defaults to `tail-agent-browser-<8hex>`). |
+
+## HTTP API
+
+All endpoints — including `GET /guide` — require `Authorization: Bearer <token>`. JSON request bodies are limited to 1 MiB and reject unknown fields. Browser-touching endpoints execute sequentially under a mutex and return `410 Gone` after `POST /detach`.
+
+| Method & Path | Parameters / JSON Body | Description |
+| :--- | :--- | :--- |
+| `GET /guide` | — | Self-describing plain-text control guide for the active session. |
+| `GET /state` | `?diff=true`, `?depth=N`, `?selector=CSS`, `?format=json` | Current URL, title, and interactive accessibility tree (`@e1`, `@e2`, ...) or diff; untrusted content wrapped in nonce boundary. |
+| `POST /open` | `{"url":"https://..."}` | Navigate to an allowed `http`/`https` URL. |
+| `POST /click` | `{"ref":"@e1"}` or `{"role":"...","name":"...","text":"...","label":"...","exact":false}` | Click an element by `@ref` or semantic locator. |
+| `POST /fill` | `{"ref":"@e2","value":"..."}` | Clear and fill an input identified by `@ref`. |
+| `POST /press` | `{"key":"Enter"}` | Send a keyboard key press to the active page. |
+| `POST /select` | `{"ref":"@e3","value":"..."}` | Select an option value on a dropdown `@ref`. |
+| `POST /wait` | Exactly one of `ref`, `text`, `url`, or `load` (`load`\|`domcontentloaded`\|`networkidle`); optional `timeout_ms` (default `10000`) | Wait for a page condition. |
+| `POST /dialog` | `{"action":"accept"\|"dismiss","text":"..."}` | Accept or dismiss an open JavaScript `alert`/`confirm`/`prompt`. |
+| `GET /screenshot` | — | Capture the current page as `image/png`. |
+| `GET /debug/console` | — | Recent browser console logs and page errors (nonce-wrapped plain text). |
+| `GET /debug/network` | `?filter=...`, `?status=...`, `?method=...` | Captured network requests (nonce-wrapped plain text). |
+| `POST /detach` | — | Detach the browser session and shut down the HTTP bridge and tunnel cleanly. |
+
+## Security Model
+
+- **Ephemeral 256-bit Bearer Auth & Lockout**: Each run generates a fresh 32-byte (64-hex-character) random token checked in constant time. After 10 failed authentication attempts within a 10-minute sliding window, the server locks out requests for 10 minutes with `429 Too Many Requests`.
+- **Scheme & Domain Allowlist**: Only `http` and `https` URLs are permitted; `file://`, `chrome://`, `javascript:`, `data:`, and `about:` return `403 Forbidden`. When `--allow-domains` is set, exact hostnames and leading `*.domain` wildcard patterns (`*.example.com` matches subdomains, not `example.com`) are enforced:
+  - In **`--attach` mode**, `--allow-domains` is enforced by the HTTP bridge on `POST /open` (`agent-browser` does not support `--allowed-domains` on attached sessions).
+  - In **`--isolated` mode**, `--allow-domains` is enforced by the HTTP bridge **and** passed to `agent-browser --allowed-domains` for in-browser containment (blocking disallowed navigations, sub-resources, WebSockets, EventSource, `sendBeacon`, and WebRTC).
+- **Per-Response Nonce Content Boundaries**: Untrusted page data returned by `/state`, `/debug/console`, `/debug/network`, and page titles is wrapped in unique per-response 96-bit nonce markers (`<<<UNTRUSTED_PAGE_CONTENT nonce=...>>> ... <<<END_UNTRUSTED_PAGE_CONTENT nonce=...>>>`) alongside `agent-browser --content-boundaries` to mitigate prompt injection.
+- **Real-Time Terminal Supervision**: Every HTTP request is logged locally with timestamp, method, path, action summary, status code, and latency.
+- **Human-in-the-Loop Confirmation (`--confirm-actions`)**:
+  - `off` (default): No interactive prompts.
+  - `destructive`: Prompts `[y/N]` on the local terminal before cross-host `/open`, Enter/Return `/press`, `/dialog` accept, actions matching destructive keywords (`delete`, `remove`, `destroy`, `submit`, `pay`, `purchase`, `checkout`, `transfer`, `send`, `confirm`, `logout`, `sign-out`, `revoke`, `reset`, `drop`), or any regex passed to `--confirm-pattern`.
+  - `all`: Prompts before every mutating endpoint (`/open`, `/click`, `/fill`, `/press`, `/select`, `/dialog`).
+  - Denied actions and non-interactive (non-TTY) stdin fail closed with `403 Forbidden`.
+- **Instant Teardown**: Pressing `Ctrl+C` (`SIGINT`/`SIGTERM`) or calling `POST /detach` gracefully stops the local HTTP server, closes the `tailcat` tunnel (discarding its ephemeral key), and detaches the `agent-browser` session without closing your attached Chrome window or tabs.
+
+## Development & Testing
+
+`tail-agent-browser` uses the Go 1.23 standard library only (zero external Go dependencies). All unit tests mock subprocess execution, browser commands, and tunneling, so the full suite runs without a live Chrome instance, `agent-browser`, or `tailcat`:
+
+```bash
+go vet ./...
+go test -race ./...
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
