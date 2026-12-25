@@ -559,14 +559,26 @@ func TestRenderAttachPromptDefault(t *testing.T) {
 	prompt := RenderAttachPrompt(AttachPromptOptions{})
 
 	for _, want := range []string{
-		"tail-agent-browser doctor",
-		"tail-agent-browser install",
+		"interactive question/checkbox UI",
+		"- [x] Remote via tailcat",
+		"- [ ] Local only (`--local-only`",
+		"- [x] Attach to open Chrome (`--attach`",
+		"- [ ] Isolated browser (`--isolated`",
+		"- [x] One-off ephemeral session",
+		"- [ ] Persistent 24/7 session (`--persistent`",
+		"- [ ] Domain allowlist (`--allow-domains`",
+		"- [ ] Terminal confirmation before destructive actions (`--confirm-actions destructive`)",
+		"`tail-agent-browser doctor`",
+		"`tail-agent-browser install`",
+		"`tail-agent-browser install --with-chromium`",
+		"`tail-agent-browser --isolated`",
 		"chrome://inspect/#remote-debugging",
 		"--remote-debugging-port=9222",
-		"--isolated",
 		"`tail-agent-browser`",
 		"GET /health",
 		"GET /state",
+		"Control Prompt",
+		"paste THAT prompt into the connecting AI (e.g. Cloud Claude or remote agent)",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("default attach prompt missing %q:\n%s", want, prompt)
@@ -575,8 +587,11 @@ func TestRenderAttachPromptDefault(t *testing.T) {
 	for _, unwanted := range []string{
 		"tailcat genkey",
 		"TAIL_AGENT_BROWSER_TOKEN",
-		"--local-only",
-		"--persistent",
+		"- [x] Local only",
+		"- [x] Persistent",
+		"`tail-agent-browser doctor --local-only`",
+		"`tail-agent-browser install --local-only`",
+		"`tail-agent-browser --local-only`",
 	} {
 		if strings.Contains(prompt, unwanted) {
 			t.Errorf("default attach prompt should not contain %q:\n%s", unwanted, prompt)
@@ -592,14 +607,25 @@ func TestRenderAttachPromptPersistentWithDomains(t *testing.T) {
 	})
 
 	for _, want := range []string{
-		"tail-agent-browser doctor",
-		"tail-agent-browser install",
+		"interactive question/checkbox UI",
+		"- [x] Remote via tailcat",
+		"- [ ] Local only (`--local-only`",
+		"- [ ] One-off ephemeral session",
+		"- [x] Persistent 24/7 session (`--persistent`",
+		`- [x] Domain allowlist (` + "`" + `--allow-domains "web.whatsapp.com,example.com"` + "`" + `)`,
+		"`--confirm-actions destructive`",
+		"`tail-agent-browser doctor`",
+		"`tail-agent-browser install`",
+		"`tail-agent-browser install --with-chromium`",
 		"chrome://inspect/#remote-debugging",
-		"tailcat genkey --key=whatsapp --fixed-region",
+		"`tailcat genkey --key=whatsapp --fixed-region`",
 		"TAIL_AGENT_BROWSER_TOKEN",
+		`tail-agent-browser --isolated --persistent --tailcat-key whatsapp --allow-domains "web.whatsapp.com,example.com"`,
 		`tail-agent-browser --persistent --tailcat-key whatsapp --allow-domains "web.whatsapp.com,example.com"`,
 		"GET /health",
 		"GET /state",
+		"Control Prompt",
+		"paste THAT prompt into the connecting AI",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("persistent attach prompt missing %q:\n%s", want, prompt)
@@ -621,10 +647,19 @@ func TestRenderAttachPromptLocalOnlyPersistent(t *testing.T) {
 	})
 
 	for _, want := range []string{
-		"tail-agent-browser doctor --local-only",
-		"tail-agent-browser install --local-only",
+		"interactive question/checkbox UI",
+		"- [ ] Remote via tailcat",
+		"- [x] Local only (`--local-only`",
+		"- [ ] One-off ephemeral session",
+		"- [x] Persistent 24/7 session (`--persistent`",
+		"`tail-agent-browser doctor --local-only`",
+		"`tail-agent-browser install --local-only`",
+		"`tail-agent-browser install --local-only --with-chromium`",
+		"`tail-agent-browser --local-only --isolated --persistent`",
 		"TAIL_AGENT_BROWSER_TOKEN",
-		"tail-agent-browser --local-only --persistent",
+		"`tail-agent-browser --local-only --persistent`",
+		"Control Prompt",
+		"paste THAT prompt into the connecting AI",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("local-only persistent prompt missing %q:\n%s", want, prompt)
@@ -633,9 +668,50 @@ func TestRenderAttachPromptLocalOnlyPersistent(t *testing.T) {
 	for _, unwanted := range []string{
 		"tailcat genkey",
 		"--tailcat-key",
+		"- [x] Remote via tailcat",
+		"`tail-agent-browser doctor`",
+		"`tail-agent-browser install`",
+		"`tail-agent-browser install --with-chromium`",
 	} {
 		if strings.Contains(prompt, unwanted) {
 			t.Errorf("local-only prompt should not contain %q:\n%s", unwanted, prompt)
+		}
+	}
+}
+
+func TestRenderAttachPromptLocalOnlyEphemeral(t *testing.T) {
+	prompt := RenderAttachPrompt(AttachPromptOptions{
+		LocalOnly: true,
+	})
+
+	for _, want := range []string{
+		"- [ ] Remote via tailcat",
+		"- [x] Local only (`--local-only`",
+		"- [x] One-off ephemeral session",
+		"- [ ] Persistent 24/7 session (`--persistent`",
+		"`tail-agent-browser doctor --local-only`",
+		"`tail-agent-browser install --local-only`",
+		"`tail-agent-browser install --local-only --with-chromium`",
+		"`tail-agent-browser --local-only --isolated`",
+		"`tail-agent-browser --local-only`",
+		"Control Prompt",
+		"paste THAT prompt into the connecting AI",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("local-only ephemeral prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	for _, unwanted := range []string{
+		"tailcat genkey",
+		"--tailcat-key",
+		"TAIL_AGENT_BROWSER_TOKEN",
+		"`tail-agent-browser doctor`",
+		"`tail-agent-browser install`",
+		"`tail-agent-browser install --with-chromium`",
+		"`tail-agent-browser --isolated`",
+	} {
+		if strings.Contains(prompt, unwanted) {
+			t.Errorf("local-only ephemeral prompt should not contain %q:\n%s", unwanted, prompt)
 		}
 	}
 }
