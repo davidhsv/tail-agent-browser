@@ -20,11 +20,12 @@ func TestRenderTailcatWithRestrictions(t *testing.T) {
 		"# tail-agent-browser — Remote Browser Control Guide",
 		"Mode: attach",
 		"Session: ephemeral",
+		"Transport: tailcat",
 		"Allowed domains: example.com, *.docs.example.com",
 		"Confirmation gate: destructive",
 		`CALL='tailcat socks curl -s -H "Authorization: Bearer deadbeef1234"'`,
 		`BASE='http://tcExampleAddr123'`,
-		"go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s",
+		"# Fallback if tailcat is unavailable: use 'go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s' instead of 'tailcat socks curl -s'",
 		"## Recommended Loop",
 		"GET /state",
 		"GET /state?diff=true",
@@ -113,6 +114,7 @@ func TestRenderLocalOnlyDefaults(t *testing.T) {
 
 	mustContain := []string{
 		"Mode: isolated",
+		"Transport: local HTTP",
 		"Allowed domains: any (http/https only)",
 		"Confirmation gate: off",
 		`CALL='curl -s -H "Authorization: Bearer tok999"'`,
@@ -124,8 +126,8 @@ func TestRenderLocalOnlyDefaults(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(out, "Fallback if tailcat is unavailable") {
-		t.Errorf("local guide should not include tailcat fallback note when FallbackCurlPrefix is empty")
+	if strings.Contains(strings.ToLower(out), "tailcat") {
+		t.Errorf("local guide must not reference tailcat when FallbackCurlPrefix is empty:\n%s", out)
 	}
 }
 
@@ -138,10 +140,16 @@ func TestRenderEmptyFieldDefaults(t *testing.T) {
 	if !strings.Contains(out, "Mode: attach") {
 		t.Errorf("expected default mode 'attach'")
 	}
+	if !strings.Contains(out, "Transport: local HTTP") {
+		t.Errorf("expected default transport 'local HTTP'")
+	}
 	if !strings.Contains(out, "Confirmation gate: off") {
 		t.Errorf("expected default confirmation gate 'off'")
 	}
 	if !strings.Contains(out, `CALL='curl -s -H "Authorization: Bearer tok"'`) {
 		t.Errorf("expected default curl prefix 'curl -s'")
+	}
+	if strings.Contains(strings.ToLower(out), "tailcat") {
+		t.Errorf("default local guide must not reference tailcat:\n%s", out)
 	}
 }

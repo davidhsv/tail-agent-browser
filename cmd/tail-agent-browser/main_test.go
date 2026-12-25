@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -154,6 +156,7 @@ func (t *stubTunnel) Close() error {
 
 type stubExecutor struct {
 	lookPathFn func(file string) (string, error)
+	runFn      func(ctx context.Context, name string, args []string, env []string) (execx.CmdResult, error)
 }
 
 func (e *stubExecutor) LookPath(file string) (string, error) {
@@ -164,6 +167,9 @@ func (e *stubExecutor) LookPath(file string) (string, error) {
 }
 
 func (e *stubExecutor) Run(ctx context.Context, name string, args []string, env []string) (execx.CmdResult, error) {
+	if e.runFn != nil {
+		return e.runFn(ctx, name, args, env)
+	}
 	return execx.CmdResult{}, nil
 }
 
@@ -501,6 +507,12 @@ func TestRunHelpFlagAndConfigWarnings(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Usage: tail-agent-browser",
+		"doctor",
+		"install",
+		"update",
+		"attach-prompt",
+		"version",
+		"--prompt-only",
 		"--persistent",
 		"--tailcat-key",
 		"TAIL_AGENT_BROWSER_TOKEN",
@@ -983,4 +995,588 @@ func TestRunTunnelReconnectUpdatesGuide(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for shutdown")
 	}
+}
+
+type fakeFileInfo struct{}
+
+func (fakeFileInfo) Name() string       { return "DevToolsActivePort" }
+func (fakeFileInfo) Size() int64        { return 16 }
+func (fakeFileInfo) Mode() fs.FileMode  { return 0o644 }
+func (fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (fakeFileInfo) IsDir() bool        { return false }
+func (fakeFileInfo) Sys() any           { return nil }
+
+func chromeReadyPreflightOpts() preflight.Options {
+	return preflight.Options{
+		GOOS:    "darwin",
+		HomeDir: "/Users/testuser",
+		StatFunc: func(path string) (os.FileInfo, error) {
+			if strings.HasSuffix(path, "Google/Chrome/DevToolsActivePort") {
+				return fakeFileInfo{}, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		DialFunc: func(context.Context, string, string) error {
+			return errors.New("unexpected dial")
+		},
+	}
+}
+
+func TestRunSubcommandDoctor(t *testing.T) {
+	t.Run("all installed and Chrome ready", func(t *testing.T) {
+		var stdout bytes.Buffer
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				switch file {
+				case "agent-browser", "tailcat", "go", "brew", "npm":
+					return "/opt/homebrew/bin/" + file, nil
+				default:
+					return "", exec.ErrNotFound
+				}
+			},
+			runFn: func(_ context.Context, name string, _ []string, _ []string) (execx.CmdResult, error) {
+				return execx.CmdResult{Stdout: []byte(name + " 1.0.0\n")}, nil
+			},
+		}
+
+		err := run(context.Background(), []string{"doctor"}, runtimeDeps{
+			stdout:        &stdout,
+			stderr:        &bytes.Buffer{},
+			exec:          execStub,
+			preflightOpts: chromeReadyPreflightOpts(),
+		})
+		if err != nil {
+			t.Fatalf("doctor returned unexpected error: %v\noutput:\n%s", err, stdout.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{"[ok]", "agent-browser", "tailcat", "chrome-attach", "all required dependencies and Chrome attach are ready"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("missing required deps returns error", func(t *testing.T) {
+		var stdout bytes.Buffer
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				return "", exec.ErrNotFound
+			},
+		}
+
+		err := run(context.Background(), []string{"doctor"}, runtimeDeps{
+			stdout:        &stdout,
+			stderr:        &bytes.Buffer{},
+			exec:          execStub,
+			preflightOpts: chromeReadyPreflightOpts(),
+		})
+		if err == nil {
+			t.Fatal("expected error when required dependencies are missing")
+		}
+		if err.Error() != "missing required dependencies; run 'tail-agent-browser install'" {
+			t.Fatalf("error = %q, want %q", err.Error(), "missing required dependencies; run 'tail-agent-browser install'")
+		}
+		if !strings.Contains(stdout.String(), "[missing]") {
+			t.Errorf("expected doctor report printed to stdout:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("local-only does not require tailcat", func(t *testing.T) {
+		var stdout bytes.Buffer
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				if file == "agent-browser" {
+					return "/opt/homebrew/bin/agent-browser", nil
+				}
+				return "", exec.ErrNotFound
+			},
+			runFn: func(_ context.Context, name string, _ []string, _ []string) (execx.CmdResult, error) {
+				return execx.CmdResult{Stdout: []byte("agent-browser 0.45.1\n")}, nil
+			},
+		}
+
+		err := run(context.Background(), []string{"doctor", "--local-only"}, runtimeDeps{
+			stdout:        &stdout,
+			stderr:        &bytes.Buffer{},
+			exec:          execStub,
+			preflightOpts: chromeReadyPreflightOpts(),
+		})
+		if err != nil {
+			t.Fatalf("doctor --local-only returned unexpected error: %v\noutput:\n%s", err, stdout.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "Mode: local-only") || !strings.Contains(out, "[optional]") {
+			t.Errorf("expected local-only mode with optional tailcat:\n%s", out)
+		}
+	})
+
+	t.Run("cdp flag is forwarded", func(t *testing.T) {
+		var stdout bytes.Buffer
+		dialed := ""
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				if file == "agent-browser" {
+					return "/opt/homebrew/bin/agent-browser", nil
+				}
+				return "", exec.ErrNotFound
+			},
+		}
+		pfOpts := preflight.Options{
+			GOOS: "linux",
+			DialFunc: func(_ context.Context, _, addr string) error {
+				dialed = addr
+				return nil
+			},
+		}
+
+		err := run(context.Background(), []string{"doctor", "--local-only", "--cdp", "9333"}, runtimeDeps{
+			stdout:        &stdout,
+			stderr:        &bytes.Buffer{},
+			exec:          execStub,
+			preflightOpts: pfOpts,
+		})
+		if err != nil {
+			t.Fatalf("doctor --cdp returned unexpected error: %v", err)
+		}
+		if dialed != "127.0.0.1:9333" {
+			t.Errorf("dialed = %q, want 127.0.0.1:9333", dialed)
+		}
+		if !strings.Contains(stdout.String(), "reachable at 9333") {
+			t.Errorf("expected reachable at 9333 in output:\n%s", stdout.String())
+		}
+	})
+}
+
+func TestRunSubcommandInstallDryRun(t *testing.T) {
+	t.Run("install --dry-run plans missing deps without executing", func(t *testing.T) {
+		var stdout bytes.Buffer
+		runCalled := false
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				switch file {
+				case "brew", "npm", "go":
+					return "/opt/homebrew/bin/" + file, nil
+				default:
+					return "", exec.ErrNotFound
+				}
+			},
+			runFn: func(context.Context, string, []string, []string) (execx.CmdResult, error) {
+				runCalled = true
+				return execx.CmdResult{}, nil
+			},
+		}
+
+		err := run(context.Background(), []string{"install", "--dry-run"}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+			exec:   execStub,
+		})
+		if err != nil {
+			t.Fatalf("install --dry-run returned error: %v", err)
+		}
+		if runCalled {
+			t.Fatal("install --dry-run must not execute commands")
+		}
+		out := stdout.String()
+		for _, want := range []string{"[dry-run] agent-browser:", "[dry-run] tailcat:"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("install --dry-run output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("install --local-only --dry-run skips tailcat", func(t *testing.T) {
+		var stdout bytes.Buffer
+		runCalled := false
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				switch file {
+				case "brew", "npm":
+					return "/opt/homebrew/bin/" + file, nil
+				default:
+					return "", exec.ErrNotFound
+				}
+			},
+			runFn: func(context.Context, string, []string, []string) (execx.CmdResult, error) {
+				runCalled = true
+				return execx.CmdResult{}, nil
+			},
+		}
+
+		err := run(context.Background(), []string{"install", "--local-only", "--dry-run"}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+			exec:   execStub,
+		})
+		if err != nil {
+			t.Fatalf("install --local-only --dry-run returned error: %v", err)
+		}
+		if runCalled {
+			t.Fatal("install --local-only --dry-run must not execute commands")
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "[dry-run] agent-browser:") {
+			t.Errorf("expected agent-browser dry-run step:\n%s", out)
+		}
+		if !strings.Contains(out, "[skip] tailcat: skipped in --local-only mode") {
+			t.Errorf("expected tailcat skipped in --local-only mode:\n%s", out)
+		}
+	})
+
+	t.Run("install --with-chromium --dry-run includes chromium step", func(t *testing.T) {
+		var stdout bytes.Buffer
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				return "/opt/homebrew/bin/" + file, nil
+			},
+		}
+
+		err := run(context.Background(), []string{"install", "--with-chromium", "--dry-run"}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+			exec:   execStub,
+		})
+		if err != nil {
+			t.Fatalf("install --with-chromium --dry-run returned error: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "[dry-run] chromium: agent-browser install") {
+			t.Errorf("expected chromium dry-run step:\n%s", stdout.String())
+		}
+	})
+}
+
+func TestRunSubcommandUpdateDryRun(t *testing.T) {
+	t.Run("update --dry-run plans updates without executing", func(t *testing.T) {
+		var stdout bytes.Buffer
+		runCalled := false
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				return "/opt/homebrew/bin/" + file, nil
+			},
+			runFn: func(context.Context, string, []string, []string) (execx.CmdResult, error) {
+				runCalled = true
+				return execx.CmdResult{}, nil
+			},
+		}
+
+		err := run(context.Background(), []string{"update", "--dry-run"}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+			exec:   execStub,
+		})
+		if err != nil {
+			t.Fatalf("update --dry-run returned error: %v", err)
+		}
+		if runCalled {
+			t.Fatal("update --dry-run must not execute commands")
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"[dry-run] agent-browser: brew upgrade agent-browser",
+			"[dry-run] tailcat: brew upgrade tailcat",
+			"[dry-run] tail-agent-browser: go install github.com/davidhsv/tail-agent-browser/cmd/tail-agent-browser@latest",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("update --dry-run output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("update --local-only --no-self --dry-run skips tailcat and self", func(t *testing.T) {
+		var stdout bytes.Buffer
+		runCalled := false
+		execStub := &stubExecutor{
+			lookPathFn: func(file string) (string, error) {
+				return "/opt/homebrew/bin/" + file, nil
+			},
+			runFn: func(context.Context, string, []string, []string) (execx.CmdResult, error) {
+				runCalled = true
+				return execx.CmdResult{}, nil
+			},
+		}
+
+		err := run(context.Background(), []string{"update", "--local-only", "--no-self", "--dry-run"}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+			exec:   execStub,
+		})
+		if err != nil {
+			t.Fatalf("update --local-only --no-self --dry-run returned error: %v", err)
+		}
+		if runCalled {
+			t.Fatal("update --local-only --no-self --dry-run must not execute commands")
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"[dry-run] agent-browser: brew upgrade agent-browser",
+			"[skip] tailcat: skipped in --local-only mode",
+			"[skip] tail-agent-browser: skipped (--no-self)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("update output missing %q:\n%s", want, out)
+			}
+		}
+	})
+}
+
+func TestRunSubcommandAttachPrompt(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		var stdout bytes.Buffer
+		err := run(context.Background(), []string{"attach-prompt"}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("attach-prompt returned error: %v", err)
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"`tail-agent-browser doctor`",
+			"`tail-agent-browser install`",
+			"chrome://inspect/#remote-debugging",
+			"`tail-agent-browser`",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("default attach-prompt missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("local-only", func(t *testing.T) {
+		var stdout bytes.Buffer
+		err := run(context.Background(), []string{"attach-prompt", "--local-only"}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("attach-prompt --local-only returned error: %v", err)
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"`tail-agent-browser doctor --local-only`",
+			"`tail-agent-browser install --local-only`",
+			"`tail-agent-browser --local-only`",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("local-only attach-prompt missing %q:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "tailcat genkey") {
+			t.Errorf("local-only attach-prompt should not mention tailcat genkey:\n%s", out)
+		}
+	})
+
+	t.Run("persistent with tailcat-key and allow-domains", func(t *testing.T) {
+		var stdout bytes.Buffer
+		err := run(context.Background(), []string{
+			"attach-prompt",
+			"--persistent",
+			"--tailcat-key", "whatsapp",
+			"--allow-domains", "web.whatsapp.com",
+		}, runtimeDeps{
+			stdout: &stdout,
+			stderr: &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("attach-prompt persistent returned error: %v", err)
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"`tailcat genkey --key=whatsapp --fixed-region`",
+			"TAIL_AGENT_BROWSER_TOKEN",
+			`tail-agent-browser --persistent --tailcat-key whatsapp --allow-domains "web.whatsapp.com"`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("persistent attach-prompt missing %q:\n%s", want, out)
+			}
+		}
+	})
+}
+
+func TestRunVersionAndUnknownSubcommand(t *testing.T) {
+	origVersion := version
+	version = "v1.2.3-test"
+	t.Cleanup(func() { version = origVersion })
+
+	for _, args := range [][]string{{"version"}, {"--version"}, {"-version"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var stdout bytes.Buffer
+			err := run(context.Background(), args, runtimeDeps{
+				stdout: &stdout,
+				stderr: &bytes.Buffer{},
+			})
+			if err != nil {
+				t.Fatalf("run(%v) returned error: %v", args, err)
+			}
+			if got, want := stdout.String(), "tail-agent-browser v1.2.3-test\n"; got != want {
+				t.Errorf("stdout = %q, want %q", got, want)
+			}
+		})
+	}
+
+	t.Run("unknown subcommand", func(t *testing.T) {
+		err := run(context.Background(), []string{"frobnicate"}, runtimeDeps{
+			stdout: &bytes.Buffer{},
+			stderr: &bytes.Buffer{},
+		})
+		if err == nil {
+			t.Fatal("expected error for unknown subcommand")
+		}
+		want := `unknown command "frobnicate" (run 'tail-agent-browser --help' for usage)`
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+}
+
+func TestRunSubcommandHelp(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"doctor", "--help"}, want: "Usage: tail-agent-browser doctor [flags]"},
+		{args: []string{"doctor", "-h"}, want: "Usage: tail-agent-browser doctor [flags]"},
+		{args: []string{"install", "--help"}, want: "Usage: tail-agent-browser install [flags]"},
+		{args: []string{"install", "-h"}, want: "Usage: tail-agent-browser install [flags]"},
+		{args: []string{"update", "--help"}, want: "Usage: tail-agent-browser update [flags]"},
+		{args: []string{"update", "-h"}, want: "Usage: tail-agent-browser update [flags]"},
+		{args: []string{"attach-prompt", "--help"}, want: "Usage: tail-agent-browser attach-prompt [flags]"},
+		{args: []string{"attach-prompt", "-h"}, want: "Usage: tail-agent-browser attach-prompt [flags]"},
+		{args: []string{"version", "--help"}, want: "Usage: tail-agent-browser version"},
+		{args: []string{"version", "-h"}, want: "Usage: tail-agent-browser version"},
+		{args: []string{"help"}, want: "Usage: tail-agent-browser [flags]"},
+		{args: []string{"help", "--help"}, want: "Usage: tail-agent-browser [flags]"},
+		{args: []string{"help", "doctor"}, want: "Usage: tail-agent-browser doctor [flags]"},
+	}
+
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			var stdout bytes.Buffer
+			err := run(context.Background(), tc.args, runtimeDeps{
+				stdout: &stdout,
+				stderr: &bytes.Buffer{},
+			})
+			if err != nil {
+				t.Fatalf("run(%v) returned unexpected error: %v", tc.args, err)
+			}
+			if !strings.Contains(stdout.String(), tc.want) {
+				t.Errorf("stdout = %q, want substring %q", stdout.String(), tc.want)
+			}
+		})
+	}
+}
+
+type syncPromptWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	written chan struct{}
+	once    sync.Once
+}
+
+func (w *syncPromptWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	w.once.Do(func() { close(w.written) })
+	return n, err
+}
+
+func (w *syncPromptWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestRunPromptOnlyMode(t *testing.T) {
+	const tok = "prompt-only-test-token-0123456789abcdef"
+
+	out := &syncPromptWriter{written: make(chan struct{})}
+	br := &stubBrowser{}
+	tun := &stubTunnel{startAddr: "tcprompt123"}
+	bannerCalled := atomic.Bool{}
+
+	deps := runtimeDeps{
+		stdin:  strings.NewReader(""),
+		stdout: out,
+		stderr: &bytes.Buffer{},
+		getenv: emptyEnv,
+		isTTY:  func(io.Reader) bool { return false },
+		exec:   &stubExecutor{},
+		newBrowser: func(exec execx.Executor, cfg config.Config) browser.Browser {
+			return br
+		},
+		newTunnel: func(exec execx.Executor, cfg config.Config, opts tunnel.TailcatOptions) tunnel.Tunnel {
+			return tun
+		},
+		newAuth: func() (*security.Authenticator, error) {
+			return security.NewAuthenticator(tok)
+		},
+		newLogger: func(w io.Writer, noColor bool) supervise.Logger {
+			return &promptOnlyCheckLogger{
+				Logger:       supervise.NewTerminalLoggerWithColor(w, false),
+				bannerCalled: &bannerCalled,
+			}
+		},
+		shutdownTimeout:  2 * time.Second,
+		detachDrainDelay: 10 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- run(ctx, []string{"--isolated", "--prompt-only", "--allow-domains", "example.com", "--port", "0"}, deps)
+	}()
+
+	select {
+	case <-out.written:
+	case err := <-runDone:
+		t.Fatalf("run exited prematurely: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for --prompt-only output")
+	}
+
+	startupOutput := out.String()
+	wantPrompt := supervise.FormatAgentPrompt(supervise.BannerInfo{
+		Mode:               string(config.ModeIsolated),
+		BaseURL:            "http://tcprompt123",
+		CurlPrefix:         "tailcat socks curl -s",
+		FallbackCurlPrefix: "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s",
+		Token:              tok,
+		AllowDomains:       []string{"example.com"},
+		ConfirmMode:        string(config.ConfirmOff),
+	}) + "\n"
+
+	if startupOutput != wantPrompt {
+		t.Fatalf("--prompt-only startup output mismatch:\ngot:\n%q\nwant:\n%q", startupOutput, wantPrompt)
+	}
+	if bannerCalled.Load() {
+		t.Fatal("PrintBanner must not be called when --prompt-only is set")
+	}
+	for _, forbidden := range []string{"====", "Copy & paste this prompt", "Press Ctrl+C"} {
+		if strings.Contains(startupOutput, forbidden) {
+			t.Errorf("--prompt-only output must not contain banner chrome %q:\n%s", forbidden, startupOutput)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("run returned error on cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
+	}
+}
+
+type promptOnlyCheckLogger struct {
+	supervise.Logger
+	bannerCalled *atomic.Bool
+}
+
+func (l *promptOnlyCheckLogger) PrintBanner(info supervise.BannerInfo) {
+	l.bannerCalled.Store(true)
+	l.Logger.PrintBanner(info)
 }

@@ -9,11 +9,109 @@ import (
 	"time"
 )
 
+func TestFormatAgentPrompt_TailcatEphemeral(t *testing.T) {
+	prompt := FormatAgentPrompt(BannerInfo{
+		Mode:               "attach",
+		LocalAddr:          "127.0.0.1:43210",
+		BaseURL:            "http://tcAbc123",
+		CurlPrefix:         "tailcat socks curl -s",
+		FallbackCurlPrefix: "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s",
+		Token:              "secret-token-42",
+	})
+
+	wantSubstrings := []string{
+		"You have access to my live browser via tail-agent-browser.",
+		`tailcat socks curl -s -H "Authorization: Bearer secret-token-42" http://tcAbc123/guide`,
+		"If tailcat is not installed in your environment, use:",
+		`go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s -H "Authorization: Bearer secret-token-42" http://tcAbc123/guide`,
+		"GET /state",
+		"@ref",
+		"GET /state?diff=true",
+		"<<<UNTRUSTED_PAGE_CONTENT ...>>>",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q\nfull prompt:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "Allowed domains:") {
+		t.Errorf("prompt without allowlist should not contain Allowed domains:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "do NOT call POST /detach") {
+		t.Errorf("ephemeral prompt should not contain persistent detach restriction:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "\x1b[") {
+		t.Errorf("prompt must not contain ANSI escape codes:\n%q", prompt)
+	}
+}
+
+func TestFormatAgentPrompt_TailcatPersistentWithAllowlist(t *testing.T) {
+	prompt := FormatAgentPrompt(BannerInfo{
+		Mode:               "attach",
+		LocalAddr:          "127.0.0.1:43210",
+		BaseURL:            "http://tcStableAddr999/",
+		CurlPrefix:         "tailcat socks curl -s",
+		FallbackCurlPrefix: "go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s",
+		Token:              "my-stable-secret",
+		AllowDomains:       []string{"example.com", "*.docs.example.com"},
+		Persistent:         true,
+	})
+
+	wantSubstrings := []string{
+		"You have access to my live browser via tail-agent-browser.",
+		`tailcat socks curl -s -H "Authorization: Bearer my-stable-secret" http://tcStableAddr999/guide`,
+		"If tailcat is not installed in your environment, use:",
+		`go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s -H "Authorization: Bearer my-stable-secret" http://tcStableAddr999/guide`,
+		"Allowed domains: example.com, *.docs.example.com",
+		"This is a persistent session — do NOT call POST /detach or close the browser when finished.",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("persistent prompt missing %q\nfull prompt:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "//guide") {
+		t.Errorf("prompt produced double slash in guide URL:\n%s", prompt)
+	}
+}
+
+func TestFormatAgentPrompt_LocalOnly(t *testing.T) {
+	prompt := FormatAgentPrompt(BannerInfo{
+		Mode:         "isolated",
+		LocalAddr:    "127.0.0.1:9222",
+		BaseURL:      "http://127.0.0.1:9222/",
+		CurlPrefix:   "curl -s",
+		Token:        "local-tok",
+		AllowDomains: []string{"example.com", "docs.golang.org"},
+	})
+
+	wantSubstrings := []string{
+		"You have access to my live browser via tail-agent-browser.",
+		`curl -s -H "Authorization: Bearer local-tok" http://127.0.0.1:9222/guide`,
+		"GET /state",
+		"@ref",
+		"GET /state?diff=true",
+		"<<<UNTRUSTED_PAGE_CONTENT ...>>>",
+		"Allowed domains: example.com, docs.golang.org",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("local-only prompt missing %q\nfull prompt:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(strings.ToLower(prompt), "tailcat") {
+		t.Errorf("local-only prompt must not mention tailcat:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "//guide") {
+		t.Errorf("local-only prompt produced double slash in guide URL:\n%s", prompt)
+	}
+}
+
 func TestTerminalLogger_PrintBanner_TailcatWithFallback(t *testing.T) {
 	var buf bytes.Buffer
 	logger := NewTerminalLoggerWithColor(&buf, false)
 
-	logger.PrintBanner(BannerInfo{
+	info := BannerInfo{
 		Mode:               "attach",
 		LocalAddr:          "127.0.0.1:43210",
 		BaseURL:            "http://tcAbc123",
@@ -22,7 +120,8 @@ func TestTerminalLogger_PrintBanner_TailcatWithFallback(t *testing.T) {
 		Token:              "secret-token-42",
 		AllowDomains:       nil,
 		ConfirmMode:        "ask",
-	})
+	}
+	logger.PrintBanner(info)
 
 	out := buf.String()
 	wantSubstrings := []string{
@@ -33,8 +132,11 @@ func TestTerminalLogger_PrintBanner_TailcatWithFallback(t *testing.T) {
 		"127.0.0.1:43210",
 		"any (http/https only)",
 		"ask",
+		"--- Copy & paste this prompt into Claude (or any AI agent) ---",
+		FormatAgentPrompt(info),
+		"--------------------------------------------------------------",
 		`tailcat socks curl -s -H "Authorization: Bearer secret-token-42" http://tcAbc123/guide`,
-		"If tailcat is not installed on the remote agent:",
+		"If tailcat is not installed in your environment, use:",
 		`go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s -H "Authorization: Bearer secret-token-42" http://tcAbc123/guide`,
 		"Press Ctrl+C at any time to detach and shut down.",
 	}
@@ -58,7 +160,7 @@ func TestTerminalLogger_PrintBanner_PersistentWithStableTokenAndKey(t *testing.T
 	var buf bytes.Buffer
 	logger := NewTerminalLoggerWithColor(&buf, false)
 
-	logger.PrintBanner(BannerInfo{
+	info := BannerInfo{
 		Mode:               "attach",
 		LocalAddr:          "127.0.0.1:43210",
 		BaseURL:            "http://tcStableAddr999",
@@ -70,7 +172,8 @@ func TestTerminalLogger_PrintBanner_PersistentWithStableTokenAndKey(t *testing.T
 		Persistent:         true,
 		StableToken:        true,
 		TailcatKey:         "browser-key-1",
-	})
+	}
+	logger.PrintBanner(info)
 
 	out := buf.String()
 	wantSubstrings := []string{
@@ -82,6 +185,11 @@ func TestTerminalLogger_PrintBanner_PersistentWithStableTokenAndKey(t *testing.T
 		"Bearer token from TAIL_AGENT_BROWSER_TOKEN",
 		"example.com",
 		"off",
+		"--- Copy & paste this prompt into Claude (or any AI agent) ---",
+		FormatAgentPrompt(info),
+		"--------------------------------------------------------------",
+		"Allowed domains: example.com",
+		"This is a persistent session — do NOT call POST /detach or close the browser when finished.",
 		`tailcat socks curl -s -H "Authorization: Bearer my-stable-secret" http://tcStableAddr999/guide`,
 		`go run github.com/tailscale/tailcat/cmd/tailcat@latest socks curl -s -H "Authorization: Bearer my-stable-secret" http://tcStableAddr999/guide`,
 		"Press Ctrl+C at any time to detach and shut down.",
@@ -100,7 +208,7 @@ func TestTerminalLogger_PrintBanner_LocalOnlyMode(t *testing.T) {
 	var buf bytes.Buffer
 	logger := NewTerminalLoggerWithColor(&buf, false)
 
-	logger.PrintBanner(BannerInfo{
+	info := BannerInfo{
 		Mode:         "isolated",
 		LocalAddr:    "127.0.0.1:9222",
 		BaseURL:      "http://127.0.0.1:9222/",
@@ -108,7 +216,8 @@ func TestTerminalLogger_PrintBanner_LocalOnlyMode(t *testing.T) {
 		Token:        "local-tok",
 		AllowDomains: []string{"example.com", "docs.golang.org"},
 		ConfirmMode:  "none",
-	})
+	}
+	logger.PrintBanner(info)
 
 	out := buf.String()
 	wantSubstrings := []string{
@@ -117,6 +226,9 @@ func TestTerminalLogger_PrintBanner_LocalOnlyMode(t *testing.T) {
 		"127.0.0.1:9222",
 		"example.com, docs.golang.org",
 		"none",
+		"--- Copy & paste this prompt into Claude (or any AI agent) ---",
+		FormatAgentPrompt(info),
+		"--------------------------------------------------------------",
 		`curl -s -H "Authorization: Bearer local-tok" http://127.0.0.1:9222/guide`,
 		"Press Ctrl+C at any time to detach and shut down.",
 	}
@@ -125,8 +237,8 @@ func TestTerminalLogger_PrintBanner_LocalOnlyMode(t *testing.T) {
 			t.Errorf("banner missing %q\nfull output:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "If tailcat is not installed") {
-		t.Errorf("local-only banner should not include tailcat fallback:\n%s", out)
+	if strings.Contains(strings.ToLower(out), "tailcat") {
+		t.Errorf("local-only banner must not mention tailcat:\n%s", out)
 	}
 	if strings.Contains(out, "//guide") {
 		t.Errorf("banner produced double slash in guide URL:\n%s", out)

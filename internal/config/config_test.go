@@ -54,6 +54,9 @@ func TestParseFlagsDefaults(t *testing.T) {
 	if cfg.NoColor {
 		t.Errorf("NoColor = true, want false")
 	}
+	if cfg.PromptOnly {
+		t.Errorf("PromptOnly = true, want false")
+	}
 	if cfg.Persistent {
 		t.Errorf("Persistent = true, want false")
 	}
@@ -83,6 +86,7 @@ func TestParseFlagsAllOptions(t *testing.T) {
 		"--confirm-actions", "DESTRUCTIVE",
 		"--confirm-pattern", `delete|remove, ^submit\b`,
 		"--no-color",
+		"--prompt-only",
 		"--session", "custom-session-1",
 	}
 
@@ -119,6 +123,9 @@ func TestParseFlagsAllOptions(t *testing.T) {
 	}
 	if !cfg.NoColor {
 		t.Errorf("NoColor = false, want true")
+	}
+	if !cfg.PromptOnly {
+		t.Errorf("PromptOnly = false, want true")
 	}
 	if cfg.Session != "custom-session-1" {
 		t.Errorf("Session = %q, want %q", cfg.Session, "custom-session-1")
@@ -162,6 +169,16 @@ func TestParseFlagsConfirmAll(t *testing.T) {
 	}
 	if cfg.ConfirmActions != ConfirmAll {
 		t.Errorf("ConfirmActions = %q, want %q", cfg.ConfirmActions, ConfirmAll)
+	}
+}
+
+func TestParseFlagsPromptOnly(t *testing.T) {
+	cfg, err := ParseFlagsWithEnv([]string{"--prompt-only"}, emptyEnv)
+	if err != nil {
+		t.Fatalf("ParseFlagsWithEnv(--prompt-only) returned unexpected error: %v", err)
+	}
+	if !cfg.PromptOnly {
+		t.Errorf("PromptOnly = false, want true")
 	}
 }
 

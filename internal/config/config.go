@@ -48,6 +48,7 @@ type Config struct {
 	ConfirmActions  ConfirmMode
 	ConfirmPatterns []string
 	NoColor         bool
+	PromptOnly      bool
 	Session         string
 	Persistent      bool
 	TailcatKey      string
@@ -76,6 +77,7 @@ func ParseFlagsWithEnv(args []string, getenv func(string) string) (Config, error
 		confirmActions string
 		confirmPattern string
 		noColor        bool
+		promptOnly     bool
 		session        string
 		persistent     bool
 		tailcatKey     string
@@ -92,6 +94,7 @@ func ParseFlagsWithEnv(args []string, getenv func(string) string) (Config, error
 	fs.StringVar(&confirmActions, "confirm-actions", string(ConfirmOff), "Interactive confirmation mode: off, destructive, or all")
 	fs.StringVar(&confirmPattern, "confirm-pattern", "", "Comma-separated regex patterns requiring confirmation")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
+	fs.BoolVar(&promptOnly, "prompt-only", false, "Print only the ready-to-paste AI agent control prompt on startup instead of the full banner")
 	fs.StringVar(&session, "session", "", "Explicit agent-browser session ID (auto-generated if empty)")
 	fs.BoolVar(&persistent, "persistent", false, "Keep session and bridge open across multiple agent runs (ignore POST /detach shutdown, auto-reconnect tunnel)")
 	fs.StringVar(&tailcatKey, "tailcat-key", "", "Persistent tailcat key name or file path (empty uses ephemeral --key=new)")
@@ -161,6 +164,7 @@ func ParseFlagsWithEnv(args []string, getenv func(string) string) (Config, error
 		ConfirmActions:  ConfirmMode(strings.ToLower(strings.TrimSpace(confirmActions))),
 		ConfirmPatterns: parsedPatterns,
 		NoColor:         noColor,
+		PromptOnly:      promptOnly,
 		Session:         sessionID,
 		Persistent:      persistent,
 		TailcatKey:      strings.TrimSpace(tailcatKey),

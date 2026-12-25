@@ -37,6 +37,12 @@ func Render(p Params) string {
 		curlPrefix = "curl -s"
 	}
 
+	fallback := strings.TrimSpace(p.FallbackCurlPrefix)
+	transport := "local HTTP"
+	if strings.HasPrefix(curlPrefix, "tailcat") || fallback != "" {
+		transport = "tailcat"
+	}
+
 	allowedDomains := "any (http/https only)"
 	if len(p.AllowDomains) > 0 {
 		allowedDomains = strings.Join(p.AllowDomains, ", ")
@@ -51,12 +57,13 @@ func Render(p Params) string {
 	b.WriteString("# tail-agent-browser — Remote Browser Control Guide\n\n")
 	fmt.Fprintf(&b, "Mode: %s\n", mode)
 	fmt.Fprintf(&b, "Session: %s\n", sessionMode)
+	fmt.Fprintf(&b, "Transport: %s\n", transport)
 	fmt.Fprintf(&b, "Allowed domains: %s\n", allowedDomains)
 	fmt.Fprintf(&b, "Confirmation gate: %s\n\n", confirmMode)
 
 	fmt.Fprintf(&b, "CALL='%s -H \"Authorization: Bearer %s\"'\n", curlPrefix, p.Token)
 	fmt.Fprintf(&b, "BASE='%s'\n", baseURL)
-	if fallback := strings.TrimSpace(p.FallbackCurlPrefix); fallback != "" {
+	if fallback != "" {
 		fmt.Fprintf(&b, "# Fallback if tailcat is unavailable: use '%s' instead of '%s'\n", fallback, curlPrefix)
 	}
 
